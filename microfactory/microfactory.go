@@ -463,11 +463,9 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	// Build all dependencies in parallel, then fail if any of them failed.
 	var wg sync.WaitGroup
 	for _, dep := range p.directDeps {
-		wg.Add(1)
-		go func(dep *GoPackage) {
-			defer wg.Done()
+		wg.Go(func() {
 			dep.Compile(config, outDir)
-		}(dep)
+		})
 	}
 	wg.Wait()
 	for _, dep := range p.directDeps {

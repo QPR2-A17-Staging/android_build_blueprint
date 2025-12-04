@@ -309,8 +309,7 @@ func CheckForChangedGlobs(fs FileSystem, r io.Reader, globsTimeMicros int64) (bo
 	var errFromCheckGlob error
 
 	for i := 0; i < runtime.NumCPU()*2; i++ {
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			for cachedGlob := range globsChan {
 				// If we've already determined we have changed globs, just finish consuming
 				// the channel without doing any more checks.
@@ -327,8 +326,7 @@ func CheckForChangedGlobs(fs FileSystem, r io.Reader, globsTimeMicros int64) (bo
 					hasChangedGlobs = true
 				}
 			}
-			wg.Done()
-		}()
+		})
 	}
 
 	globsFileIter, errFromDecoder := globsFileDecoder.iter()
@@ -375,8 +373,7 @@ func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([
 	wg := sync.WaitGroup{}
 
 	for i := 0; i < runtime.NumCPU()*2; i++ {
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			for cachedGlob := range cachedGlobsChan {
 				changed, err := checkIfGlobDepsChanged(fs, cachedGlob, globsTimeMicros)
 				if err != nil {
@@ -385,8 +382,7 @@ func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([
 					restoredGlobsChan <- cachedGlob
 				}
 			}
-			wg.Done()
-		}()
+		})
 	}
 
 	var restoredGlobs []GlobResult
