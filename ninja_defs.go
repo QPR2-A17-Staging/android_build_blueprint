@@ -123,25 +123,41 @@ type HostTool struct {
 	inner *hostToolInner
 }
 
-type hostToolInner struct {
-	once  sync.Once
-	f     func(config any) (HostToolParams, error)
+type hostToolCachedResult struct {
 	value string
 	deps  []string
 	err   error
+}
+
+type hostToolInner struct {
+	mu    sync.Mutex
+	cache map[any]hostToolCachedResult
+	f     func(config any) (HostToolParams, error)
 }
 
 // Gets the value (the string to put in the command line) and deps of this host tool.
 // Generally, you shouldn't call this, you should pass the HostTool to a blueprint.NewCommand().
 // However in some cases where we build a command from strings it's necessary.
 func (h *HostTool) GetValueAndDeps(config any) (string, []string, error) {
-	h.inner.once.Do(func() {
-		params, err := h.inner.f(config)
-		h.inner.value = params.Value
-		h.inner.deps = params.Deps
-		h.inner.err = err
-	})
-	return h.inner.value, h.inner.deps, h.inner.err
+	h.inner.mu.Lock()
+	defer h.inner.mu.Unlock()
+
+	if h.inner.cache == nil {
+		h.inner.cache = make(map[any]hostToolCachedResult)
+	}
+
+	if res, ok := h.inner.cache[config]; ok {
+		return res.value, res.deps, res.err
+	}
+
+	params, err := h.inner.f(config)
+	res := hostToolCachedResult{
+		value: params.Value,
+		deps:  params.Deps,
+		err:   err,
+	}
+	h.inner.cache[config] = res
+	return res.value, res.deps, res.err
 }
 
 type HostToolParams struct {
