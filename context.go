@@ -323,9 +323,12 @@ func (c *Context) ContainsIncludeTag(name string) bool {
 }
 
 // iterateAllVariants returns an iter.Seq that iterates over every variant of every module.
-func (c *Context) iterateAllVariants() iter.Seq[*moduleInfo] {
+func (c *Context) iterateAllVariants(partial bool) iter.Seq[*moduleInfo] {
 	return func(yield func(*moduleInfo) bool) {
 		for _, group := range c.moduleGroups {
+			if partial && group.passive.Load() {
+				continue
+			}
 			for _, module := range group.modules {
 				if !yield(module) {
 					return
@@ -413,7 +416,7 @@ type moduleGroup struct {
 	cachedVariantsOnDemand map[string]*moduleInfo
 
 	// Indicates the module group is not yet in the build graph.
-	passive bool
+	passive atomic.Bool
 }
 
 func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
@@ -3256,13 +3259,13 @@ func cycleError(cycle []*moduleInfo) (errs []error) {
 func (c *Context) updateDependencies() (errs []error) {
 	c.cachedDepsModified = true
 
-	for module := range c.iterateAllVariants() {
+	for module := range c.iterateAllVariants(true) {
 		// Reset the forward and reverse deps without reducing their capacity to avoid reallocation.
 		module.reverseDeps = module.reverseDeps[:0]
 		module.forwardDeps = module.forwardDeps[:0]
 	}
 
-	for module := range c.iterateAllVariants() {
+	for module := range c.iterateAllVariants(true) {
 		// Add an implicit dependency ordering on all earlier modules in the same module group
 		selfIndex := slices.Index(module.group.modules, module)
 		module.forwardDeps = slices.Grow(module.forwardDeps, selfIndex+len(module.directDeps))
@@ -3298,7 +3301,7 @@ type WeightedOutputsModuleInfo struct {
 
 func (c *Context) GetWeightedOutputsFromPredicate(predicate func(*WeightedOutputsModuleInfo) (bool, int)) map[string]int {
 	outputToWeight := make(map[string]int)
-	for m := range c.iterateAllVariants() {
+	for m := range c.iterateAllVariants(true) {
 		info := WeightedOutputsModuleInfo{
 			Type:      m.typeName,
 			DepsCount: len(m.directDeps),
@@ -3484,13 +3487,13 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				foundCount := 0
 				for _, m := range c.moduleGroups {
 					if alreadyFound, isTarget := targetMap[m.name]; isTarget {
-						m.passive = false
+						m.passive.Store(false)
 						if !alreadyFound {
 							targetMap[m.name] = true
 							foundCount++
 						}
 					} else {
-						m.passive = true
+						m.passive.Store(true)
 					}
 				}
 
@@ -3503,7 +3506,22 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 					}
 					panic(fmt.Sprintf("the requested targets are not found: %v", notFound))
 				}
+
+				// Mark all the requested modules and their transitive closure as active.
+				errs = parallelVisit(c.iterateAllVariants(false), topDownVisitor, parallelVisitLimit,
+					func(module *moduleInfo, pause pauseFunc) bool {
+						if !module.group.passive.Load() {
+							for _, dep := range module.directDeps {
+								dep.module.group.passive.Store(false)
+							}
+						}
+						return false
+					})
+				if len(errs) > 0 {
+					break
+				}
 			}
+
 			name := mutatorGroup[0].name
 			if len(mutatorGroup) > 1 {
 				name += "_plus_" + strconv.Itoa(len(mutatorGroup)-1)
@@ -3758,7 +3776,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(), direction.orderer(), parallelVisitLimit, visit)
+	visitErrs := parallelVisit(c.iterateAllVariants(true), direction.orderer(), parallelVisitLimit, visit)
 
 	if len(visitErrs) > 0 {
 		return nil, visitErrs
@@ -3975,7 +3993,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(), bottomUpVisitor, parallelVisitLimit,
+	visitErrs := parallelVisit(c.iterateAllVariants(true), bottomUpVisitor, parallelVisitLimit,
 		func(module *moduleInfo, pause pauseFunc) bool {
 			module.cachedUniqueName = c.nameInterface.UniqueName(newNamespaceContext(module), module.group.name)
 			sanitizedName := toNinjaName(module.cachedUniqueName)
@@ -5229,7 +5247,7 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 		return []error{ErrBuildActionsNotReady}
 	}
 
-	errors := parallelVisitSimple(c.iterateAllVariants(), 1000, func(m *moduleInfo, _ int) []error {
+	errors := parallelVisitSimple(c.iterateAllVariants(true), 1000, func(m *moduleInfo, _ int) []error {
 		var errors []error
 		for i, provider := range m.providers {
 			if provider != nil {
@@ -5560,7 +5578,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 
 	var modules []*moduleInfo
 
-	for module := range c.iterateAllVariants() {
+	for module := range c.iterateAllVariants(true) {
 		modules = append(modules, module)
 	}
 
@@ -6436,7 +6454,7 @@ func (c *Context) RecordSandboxMetrics(config any) {
 		metrics.updateSandboxMetrics(name, def.Source, def.SandboxDisabled)
 	}
 
-	for module := range c.iterateAllVariants() {
+	for module := range c.iterateAllVariants(true) {
 		for _, r := range module.actionDefs.rules {
 			name := r.fullName(nil)
 			metrics.updateSandboxMetrics(name, r.def_.Source, r.def_.SandboxDisabled)
