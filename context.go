@@ -3483,13 +3483,15 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				for _, t := range c.partialAnalysisTargets {
 					targetMap[t] = false
 				}
-
 				foundCount := 0
 				for _, m := range c.moduleGroups {
-					if alreadyFound, isTarget := targetMap[m.name]; isTarget {
+					// Use the module name from blueprint file to identify all the decorated
+					// modules such as "prebuilt_" and "_sysprop_library".
+					baseName := m.modules[0].logicModule.BaseModuleName()
+					if alreadyFound, isTarget := targetMap[baseName]; isTarget {
 						m.passive.Store(false)
 						if !alreadyFound {
-							targetMap[m.name] = true
+							targetMap[baseName] = true
 							foundCount++
 						}
 					} else {
