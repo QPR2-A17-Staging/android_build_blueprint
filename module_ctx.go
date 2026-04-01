@@ -253,6 +253,11 @@ type EarlyModuleContext interface {
 	// ModuleErrorf reports an error at the line number of the module type in the module definition.
 	ModuleErrorf(fmt string, args ...interface{})
 
+	// ContinuableModuleErrorf reports an error at the line number of the module type in the module definition.
+	// The build will keep running and reporting more "continuable" errors instead of failing early like regular
+	// ModuleErrorf, but will eventually fail.
+	ContinuableModuleErrorf(fmt string, args ...interface{})
+
 	// PropertyErrorf reports an error at the line number of a property in the module definition.
 	PropertyErrorf(property, fmt string, args ...interface{})
 
@@ -470,14 +475,15 @@ type ModuleContext interface {
 var _ BaseModuleContext = (*baseModuleContext)(nil)
 
 type baseModuleContext struct {
-	context        *Context
-	config         interface{}
-	module         *moduleInfo
-	errs           []error
-	visitingParent *moduleInfo
-	visitingDep    depInfo
-	ninjaFileDeps  []string
-	evaluator      proptools.ConfigurableEvaluator
+	context           *Context
+	config            interface{}
+	module            *moduleInfo
+	errs              []error
+	continuableErrors []error
+	visitingParent    *moduleInfo
+	visitingDep       depInfo
+	ninjaFileDeps     []string
+	evaluator         proptools.ConfigurableEvaluator
 }
 
 func (d *baseModuleContext) moduleInfo() *moduleInfo {
@@ -526,6 +532,12 @@ func (d *baseModuleContext) error(err error) {
 	}
 }
 
+func (d *baseModuleContext) continuableError(err error) {
+	if err != nil {
+		d.continuableErrors = append(d.continuableErrors, err)
+	}
+}
+
 func (d *baseModuleContext) Errorf(pos scanner.Position,
 	format string, args ...interface{}) {
 
@@ -539,6 +551,12 @@ func (d *baseModuleContext) ModuleErrorf(format string,
 	args ...interface{}) {
 
 	d.error(d.context.moduleErrorf(d.module, format, args...))
+}
+
+func (d *baseModuleContext) ContinuableModuleErrorf(format string,
+	args ...interface{}) {
+
+	d.continuableError(d.context.moduleErrorf(d.module, format, args...))
 }
 
 func (d *baseModuleContext) PropertyErrorf(property, format string,
