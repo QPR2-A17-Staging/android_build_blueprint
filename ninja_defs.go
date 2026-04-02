@@ -89,25 +89,27 @@ func (c *Command) IsEmpty() bool {
 	return len(c.command) == 0
 }
 
-func (c *Command) getCommandAndDeps(config any) (string, []string, error) {
+func (c *Command) getCommandAndDepsAndOrderOnlys(config any) (string, []string, []string, error) {
 	var result strings.Builder
 	var deps []string
+	var orderOnlys []string
 	for _, part := range c.command {
 		switch p := part.(type) {
 		case string:
 			result.WriteString(p)
 		case HostTool:
-			cmd, newDeps, err := p.GetValueAndDeps(config)
+			cmd, newDeps, newOrderOnlys, err := p.GetValueAndDeps(config)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 			result.WriteString(cmd)
 			deps = append(deps, newDeps...)
+			orderOnlys = append(orderOnlys, newOrderOnlys...)
 		default:
 			panic(fmt.Sprintf("unexpected type in Command: %v", p))
 		}
 	}
-	return result.String(), deps, nil
+	return result.String(), deps, orderOnlys, nil
 }
 
 // A host tool that may be used an a RuleParam's Command2.
@@ -123,30 +125,49 @@ type HostTool struct {
 	inner *hostToolInner
 }
 
+type hostToolCachedResult struct {
+	value      string
+	deps       []string
+	orderOnlys []string
+	err        error
+}
+
 type hostToolInner struct {
-	once  sync.Once
+	mu    sync.Mutex
+	cache map[any]hostToolCachedResult
 	f     func(config any) (HostToolParams, error)
-	value string
-	deps  []string
-	err   error
 }
 
 // Gets the value (the string to put in the command line) and deps of this host tool.
 // Generally, you shouldn't call this, you should pass the HostTool to a blueprint.NewCommand().
 // However in some cases where we build a command from strings it's necessary.
-func (h *HostTool) GetValueAndDeps(config any) (string, []string, error) {
-	h.inner.once.Do(func() {
-		params, err := h.inner.f(config)
-		h.inner.value = params.Value
-		h.inner.deps = params.Deps
-		h.inner.err = err
-	})
-	return h.inner.value, h.inner.deps, h.inner.err
+func (h *HostTool) GetValueAndDeps(config any) (string, []string, []string, error) {
+	h.inner.mu.Lock()
+	defer h.inner.mu.Unlock()
+
+	if h.inner.cache == nil {
+		h.inner.cache = make(map[any]hostToolCachedResult)
+	}
+
+	if res, ok := h.inner.cache[config]; ok {
+		return res.value, res.deps, res.orderOnlys, res.err
+	}
+
+	params, err := h.inner.f(config)
+	res := hostToolCachedResult{
+		value:      params.Value,
+		deps:       params.Deps,
+		orderOnlys: params.OrderOnlys,
+		err:        err,
+	}
+	h.inner.cache[config] = res
+	return res.value, res.deps, res.orderOnlys, res.err
 }
 
 type HostToolParams struct {
-	Value string
-	Deps  []string
+	Value      string
+	Deps       []string
+	OrderOnlys []string
 }
 
 func NewCommand(args ...any) Command {
@@ -242,26 +263,28 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 		return nil, fmt.Errorf("encountered rule params with no command " +
 			"specified")
 	} else if params.Command != "" && !params.Command2.IsEmpty() {
-		cmd2, _, _ := params.Command2.getCommandAndDeps(config)
+		cmd2, _, _, _ := params.Command2.getCommandAndDepsAndOrderOnlys(config)
 		return nil, fmt.Errorf("cannot set both Command and Command2 in rule params: %q, %q", params.Command, cmd2)
 	}
 
 	if !params.Command2.IsEmpty() {
-		cmd, deps, err := params.Command2.getCommandAndDeps(config)
+		cmd, deps, orderOnlys, err := params.Command2.getCommandAndDepsAndOrderOnlys(config)
 		if err != nil {
 			return nil, err
 		}
 		params.Command = cmd
 		params.CommandDeps = append(params.CommandDeps, deps...)
+		params.CommandOrderOnly = append(params.CommandOrderOnly, orderOnlys...)
 	}
 
 	if params.CommandDepsTools != nil {
 		for _, hostTool := range params.CommandDepsTools {
-			_, deps, err := hostTool.GetValueAndDeps(config)
+			_, deps, orderOnlys, err := hostTool.GetValueAndDeps(config)
 			if err != nil {
 				return nil, err
 			}
 			params.CommandDeps = append(params.CommandDeps, deps...)
+			params.CommandOrderOnly = append(params.CommandOrderOnly, orderOnlys...)
 		}
 	}
 
@@ -538,7 +561,7 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 		implicitOuts        = b.ImplicitOutputs
 		explicitDeps        = b.Inputs
 		implicitDeps        = b.Implicits
-		orderOnlyDeps       = b.OrderOnly
+		orderOnlys          = b.OrderOnly
 		validations         = b.Validations
 		outputStrings       = b.OutputStrings
 		implicitOutStrings  = b.ImplicitOutputStrings
@@ -550,10 +573,10 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 
 	if b.RuleDef != nil {
 		implicitDeps = append(b.RuleDef.CommandDeps, implicitDeps...)
-		orderOnlyDeps = append(b.RuleDef.CommandOrderOnly, orderOnlyDeps...)
+		orderOnlys = append(b.RuleDef.CommandOrderOnly, orderOnlys...)
 	}
 
-	err := nw.Build(comment, rule, outputs, implicitOuts, explicitDeps, implicitDeps, orderOnlyDeps, validations,
+	err := nw.Build(comment, rule, outputs, implicitOuts, explicitDeps, implicitDeps, orderOnlys, validations,
 		outputStrings, implicitOutStrings, explicitDepStrings,
 		implicitDepStrings, orderOnlyDepStrings.ToSlice(), validationStrings,
 		nameTracker)
