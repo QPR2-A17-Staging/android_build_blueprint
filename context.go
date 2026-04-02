@@ -253,6 +253,10 @@ type Context struct {
 	splitAllVariants bool
 
 	partialAnalysisTargets []string
+
+	// When true, findVariant will validate that `A -> B` variant resolution does not
+	// depend on any transitive dependencies of `B`
+	validateNoDepProviderAccessInVariationResolution bool
 }
 
 type orderOnlyStringsInfo struct {
@@ -415,6 +419,9 @@ type moduleGroup struct {
 
 	// Indicates the module group is not yet in the build graph.
 	passive atomic.Bool
+
+	// Returns true if this group has been renamed from its original name.
+	renamed bool
 }
 
 func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
@@ -474,6 +481,7 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 		var variantOnDemand *moduleInfo
 		var errs []error
 		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
+		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
 		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
 		if len(errs) > 0 || onDemandVariantForIncomingTransition.createdOnDemandIncompatible {
 			variantOnDemand = nil
@@ -693,9 +701,10 @@ type moduleInfo struct {
 
 	moduleIncrementalInfo
 
-	createdOnDemand            bool
-	createdOnDemandReplaceWith *moduleInfo
-	requestedOnDemandVariant   variationMap
+	createdOnDemand                   bool
+	createdOnDemandReplaceWith        *moduleInfo
+	requestedOnDemandVariant          variationMap
+	noDepProvidersInVariantResolution bool
 	// Properties used to determine whether a requested on-demand variant can be created.
 	createdOnDemandIncompatible    bool
 	createdOnDemandSupportedSplits []TransitionInfo
@@ -1121,6 +1130,14 @@ func (c *Context) GetSplitAllVariants() bool {
 
 func (c *Context) SetSplitAllVariants(s bool) {
 	c.splitAllVariants = s
+}
+
+func (c *Context) GetValidateNoDepProviderAccessInVariantResolution() bool {
+	return c.validateNoDepProviderAccessInVariationResolution
+}
+
+func (c *Context) SetValidateNoDepProviderAccessInVariantResolution(v bool) {
+	c.validateNoDepProviderAccessInVariationResolution = v
 }
 
 func (c *Context) CacheAllBuildActions(soongOutDir string) (err error) {
@@ -2447,6 +2464,9 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			// This variant can then be used as the context for the IncomingTransition.
 			matchingInputVariant = onDemandMatchingVariant
 			if outgoingTransitionInfo != nil {
+				if onDemandMatchingVariant.requestedOnDemandVariant.variations == nil {
+					onDemandMatchingVariant.requestedOnDemandVariant.variations = make(map[string]string)
+				}
 				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = outgoingTransitionInfo.Variation()
 			}
 			// Rerun till propagate mutator handle of the Transition mutator.
@@ -2567,6 +2587,33 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 				// non-far dependencies use equality, so only the first match needs to be checked.
 				break
 			}
+		}
+	}
+
+	// Add a validation to check that the variants in `possibleDeps` did not use any of its own dependencies
+	// to determine which variant should be selected as `foundDep`.
+	// This validation exists to ensure that findVariant returns the same result with frontloaded and on-demand
+	// variant creation.
+	// TODO: This validation is currently not supported for all cases.
+	validationSupported := !possibleDeps.renamed &&
+		foundDep != nil && foundDep.createdBy == nil &&
+		mutatorIndex > c.mutatorIndexAfterLastCreateModule &&
+		possibleDeps.coreModuleInfo.factory != nil &&
+		len(possibleDeps.supportedVariantsOnDemand) > 0
+	if validationSupported &&
+		c.GetValidateNoDepProviderAccessInVariantResolution() {
+		validationVariant := c.createVariantOnDemand(possibleDeps, newVariantBeforeTransitions)
+		validationVariant.noDepProvidersInVariantResolution = true
+		if validationVariant.requestedOnDemandVariant.variations == nil {
+			validationVariant.requestedOnDemandVariant = variationMap{}
+		}
+		variantNoDepProviders, _, errs := c.applyTransitions(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, validationVariant)
+		if !foundDep.variant.variations.equal(variantNoDepProviders) || len(errs) > 0 {
+			panic(fmt.Sprintf("Detected usage of direct dependency providers in determining variant of %s. Variant with dep providers %s, variant without dep providers %s\n",
+				foundDep,
+				foundDep.variant.variations,
+				variantNoDepProviders,
+			))
 		}
 	}
 

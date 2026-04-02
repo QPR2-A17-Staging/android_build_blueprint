@@ -752,6 +752,9 @@ func (m *baseModuleContext) OtherModuleProvider(logicModule ModuleOrProxy, provi
 	if logicModule == nil {
 		return nil, false
 	}
+	if m.module != logicModule.info() && m.module.noDepProvidersInVariantResolution {
+		return nil, false
+	}
 	return m.context.provider(logicModule.info(), provider.provider())
 }
 
