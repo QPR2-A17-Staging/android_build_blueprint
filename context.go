@@ -3697,6 +3697,10 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 
 		module.finishedMutator = mutatorGroup[len(mutatorGroup)-1].index
 
+		if len(mctx.continuableErrors) > 0 {
+			errsCh <- mctx.continuableErrors
+		}
+
 		hasErrors := false
 		if len(mctx.errs) > 0 {
 			errsCh <- mctx.errs
@@ -4055,6 +4059,10 @@ func (c *Context) generateModuleBuildActions(config interface{},
 			}()
 
 			module.finishedGenerateBuildActions = true
+
+			if len(mctx.continuableErrors) > 0 {
+				errsCh <- mctx.continuableErrors
+			}
 
 			if len(mctx.errs) > 0 {
 				errsCh <- mctx.errs
