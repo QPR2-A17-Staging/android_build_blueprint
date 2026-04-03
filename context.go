@@ -328,7 +328,7 @@ func (c *Context) ContainsIncludeTag(name string) bool {
 func (c *Context) iterateAllVariants(partial bool) iter.Seq[*moduleInfo] {
 	return func(yield func(*moduleInfo) bool) {
 		for _, group := range c.moduleGroups {
-			if partial && group.passive.Load() {
+			if partial && group.passive {
 				continue
 			}
 			for _, module := range group.modules {
@@ -417,11 +417,11 @@ type moduleGroup struct {
 	// Set to empty at the end of mutator.
 	cachedVariantsOnDemand map[string]*moduleInfo
 
-	// Indicates the module group is not yet in the build graph.
-	passive atomic.Bool
-
 	// Returns true if this group has been renamed from its original name.
 	renamed bool
+
+	// Indicates the module group is not yet in the build graph.
+	passive bool
 }
 
 func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
@@ -720,7 +720,8 @@ type moduleInfo struct {
 	createdOnDemandIncompatible    bool
 	createdOnDemandSupportedSplits []TransitionInfo
 	// Index used for sorting primary and on-demand variants. Special-cased to android's image mutator for now.
-	sortIndex int
+	sortIndex      int
+	newlyActivated bool
 }
 
 type providerInfo struct {
@@ -2771,7 +2772,14 @@ func (bottomUpVisitorImpl) propagate(module *moduleInfo) []*moduleInfo {
 type topDownVisitorImpl struct{}
 
 func (topDownVisitorImpl) waitCount(module *moduleInfo) int {
-	return len(module.reverseDeps)
+	// No need to wait for the passive rdeps to finish.
+	cnt := 0
+	for _, d := range module.reverseDeps {
+		if !d.group.passive {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (topDownVisitorImpl) propagate(module *moduleInfo) []*moduleInfo {
@@ -2911,7 +2919,9 @@ func (worker *parallelVisitWorker) runQueue(queue []*moduleInfo) bool {
 		// on propagation order, and add them to the queue if they are
 		// ready to start.
 		for _, module := range worker.order.propagate(worker.current) {
-			if module.waitingCount.Add(-1) == 0 {
+			// Don't schedule passive one even if all its dependencies run, this is to
+			// avoid running the passive rdeps that are not in the build graph.
+			if module.waitingCount.Add(-1) == 0 && !module.group.passive {
 				worker.unblocked = append(worker.unblocked, module)
 			}
 		}
@@ -2998,6 +3008,11 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	workers := 0       // Total number of spawned workers.
 
 	hung := make(map[*moduleInfo]bool)
+	// Modules that are added from unblocked response or newly activated
+	// block can cause the same module being added more than once, this map is to
+	// track those modules and prevent it from happening. This should performance
+	// better than using a lock to avoid the duplicated requests from the beginning.
+	inQueue := make(map[*moduleInfo]bool)
 
 	cancel := false // will be set when any worker returns an error.
 
@@ -3023,17 +3038,30 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	}
 
 	toVisit := 0
+	// Initialize waitingCount for each module based on the visit order.
+	// Modules with a waitingCount of 0 are added to the initial queue if they are not passive.
+	// Passive modules are included in dependency counts but are not scheduled initially.
+	// They can only become active and be scheduled if an active module adds a dependency on them
+	// during the parallelVisit process.
+	//
+	// This logic relies on the assumption that active modules do not have passive transitive
+	// dependencies at the start of parallelVisit. This ensures:
+	// 1. Active modules have a correct initial waitingCount, and can run as usual.
+	// 2. Passive modules, if activated later, will also have a correct waitingCount
+	//    reflecting their dependencies, and can run once those dependencies run.
+	// If an active module started with a passive dependency, the passive module would never be queued,
+	// potentially causing deadlocks.
 
-	// Initialize waitingCount on each module with the number of modules that need to complete before it can run.
-	// Add any modules whose waitingCount is 0 to the initial queue of ready modules.
 	for module := range moduleIter {
-		hung[module] = true
-		toVisit++
 		waitingCount := order.waitCount(module)
 		module.waitingCount.Store(int32(waitingCount))
-		if waitingCount == 0 {
-			queue = append(queue, module)
-			queuedModules++
+		if !module.group.passive {
+			if waitingCount == 0 {
+				queue = append(queue, module)
+				queuedModules++
+			}
+			toVisit++
+			hung[module] = true
 		}
 	}
 	queue = slices.Grow(queue, toVisit-len(queue))
@@ -3116,10 +3144,13 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 			}
 		}
 
-		if len(response.unblocked) > 0 {
+		for _, m := range response.unblocked {
 			// Add any modules that were made ready to the queue.
-			queuedModules += len(response.unblocked)
-			queue = append(queue, response.unblocked...)
+			if !inQueue[m] {
+				queuedModules++
+				queue = append(queue, m)
+				inQueue[m] = true
+			}
 		}
 
 		// Re-queue any returned modules.
@@ -3131,9 +3162,10 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 
 		// Handle a requested pause.
 		if response.pause.paused != nil {
+			until := response.pause.until
 			// This goroutine is the only one that can set waitingCount to -1, so reading it here does not
 			// race with updating pauseMap if the value is not yet -1.
-			if response.pause.until.waitingCount.Load() == -1 {
+			if until.waitingCount.Load() == -1 {
 				// Module being paused for is already finished, resume immediately.
 				// activeWorkers was decremented above when the response was received,
 				// re-increment it as it is going to resume.
@@ -3141,7 +3173,7 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 				close(response.pause.unpause)
 			} else {
 				// Register for unpausing.
-				pauseMap[response.pause.until] = append(pauseMap[response.pause.until], response.pause)
+				pauseMap[until] = append(pauseMap[until], response.pause)
 				pausedWorkers++
 				activeModules--
 
@@ -3153,6 +3185,41 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 					toVisit++
 					hung[response.pause.until] = true
 					queuedModules++
+				} else if until.group.passive {
+					if _, ok := order.(bottomUpVisitorImpl); !ok {
+						panic(fmt.Errorf("module activation can only happen in bottom-up mutator: %v", order))
+					}
+					// When an active module adds a passive one as dependency, the active one
+					// will be paused as usual. Here we walk the transitive dependencies of
+					// the passive module and change all of them to active, so they can be found
+					// and scheduled by the main loop. This is safe to do because this go routine
+					// is the only place where we can activate a passive module inside the parallelVisit.
+					modulesToActivate := make(map[*moduleInfo]bool)
+					visitDeps(until,
+						func(dep depInfo, parent *moduleInfo) bool {
+							if dep.module.group.passive {
+								modulesToActivate[dep.module] = true
+								return true // Continue traversal
+							}
+							// Stop if we hit an already active module, the idea is that an active module
+							// should already have its transitive dependencies set to active.
+							return false
+						})
+					modulesToActivate[until] = true
+
+					for module := range modulesToActivate {
+						module.group.passive = false
+						module.newlyActivated = true
+						toVisit++ // Now expected to be visited
+						hung[response.pause.until] = true
+
+						// Add to queue if its dependencies were already met while it was passive.
+						if module.waitingCount.Load() == 0 && !inQueue[module] {
+							queue = append(queue, module)
+							queuedModules++
+							inQueue[module] = true
+						}
+					}
 				}
 			}
 		}
@@ -3277,6 +3344,39 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	}
 
 	return nil
+}
+
+// Simplified version of Context.walkDeps that is used to activate the passive modules
+// inside a module's transitive closure.
+func visitDeps(topModule *moduleInfo, visit func(depInfo, *moduleInfo) bool) {
+	visited := make(map[*moduleInfo]bool)
+	var visiting *moduleInfo
+
+	defer func() {
+		if r := recover(); r != nil {
+			panic(newPanicErrorf(r, "visitDeps(%s, %s) for dependency %s",
+				topModule, funcName(visit), visiting))
+		}
+	}()
+
+	var walk func(module *moduleInfo)
+	walk = func(module *moduleInfo) {
+		for _, dep := range module.directDeps {
+			if !visited[dep.module] {
+				visiting = dep.module
+				recurse := true
+				if visit != nil {
+					recurse = visit(dep, module)
+				}
+				if recurse && !visited[dep.module] {
+					walk(dep.module)
+					visited[dep.module] = true
+				}
+			}
+		}
+	}
+
+	walk(topModule)
 }
 
 func cycleError(cycle []*moduleInfo) (errs []error) {
@@ -3551,24 +3651,27 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 		}
 
 		for _, mutatorGroup := range mutatorGroups {
-			if mutatorGroup[0].index == c.mutatorIndexAfterLastCreateModule && len(c.partialAnalysisTargets) > 0 {
+			// Initialize the build graph after the prepartial mutator which will store the core module info.
+			if mutatorGroup[0].index == c.mutatorIndexAfterLastCreateModule+1 && len(c.partialAnalysisTargets) > 0 {
 				targetMap := make(map[string]bool, len(c.partialAnalysisTargets))
 				for _, t := range c.partialAnalysisTargets {
 					targetMap[t] = false
 				}
 				foundCount := 0
+				var requested []*moduleInfo
 				for _, m := range c.moduleGroups {
 					// Use the module name from blueprint file to identify all the decorated
 					// modules such as "prebuilt_" and "_sysprop_library".
 					baseName := m.modules[0].logicModule.BaseModuleName()
 					if alreadyFound, isTarget := targetMap[baseName]; isTarget {
-						m.passive.Store(false)
+						m.passive = false
+						requested = append(requested, m.modules...)
 						if !alreadyFound {
 							targetMap[baseName] = true
 							foundCount++
 						}
 					} else {
-						m.passive.Store(true)
+						m.passive = true
 					}
 				}
 
@@ -3579,19 +3682,19 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 							notFound = append(notFound, target)
 						}
 					}
-					panic(fmt.Sprintf("the requested targets are not found: %v", notFound))
+					errs = append(errs, fmt.Errorf("the requested targets are not found: %v", notFound))
 				}
 
 				// Mark all the requested modules and their transitive closure as active.
-				errs = parallelVisit(c.iterateAllVariants(false), topDownVisitor, parallelVisitLimit,
-					func(module *moduleInfo, pause pauseFunc) bool {
-						if !module.group.passive.Load() {
-							for _, dep := range module.directDeps {
-								dep.module.group.passive.Store(false)
-							}
+				for _, m := range requested {
+					visitDeps(m, func(dep depInfo, parent *moduleInfo) bool {
+						group := dep.module.group
+						if group.passive {
+							group.passive = false
 						}
-						return false
+						return true
 					})
+				}
 				if len(errs) > 0 {
 					break
 				}
@@ -3721,7 +3824,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			panic("split module found in sorted module list")
 		}
 
-		if module.createdOnDemand {
+		if module.createdOnDemand || module.newlyActivated {
 			// Send a request to the main coordinator goroutine to check
 			// if the previous mutators need to be run on this on demand variant.
 			// This allows the coordinator goroutine to dedupe processing if necessary.
@@ -3747,6 +3850,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 				pause(moduleReplaceWith)
 			}
 			module.createdOnDemandReplaceWith = moduleReplaceWith
+			module.newlyActivated = false
 			return false
 		}
 
@@ -3806,6 +3910,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			// created using CreateModule.
 			mctx.storeCoreModuleInfo()
 		}
+		module.newlyActivated = false
 
 		mutatorContextPool.Put(mctx)
 		mctx = nil
@@ -3863,7 +3968,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(true), direction.orderer(), parallelVisitLimit, visit)
+	visitErrs := parallelVisit(c.iterateAllVariants(false), direction.orderer(), parallelVisitLimit, visit)
 
 	if len(visitErrs) > 0 {
 		return nil, visitErrs
@@ -3996,7 +4101,9 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 
 	for _, module := range onDemandModules {
 		moduleGroupsWithOnDemandModules[module.group] = true
-		insertIntoModuleGroup(module)
+		if module.createdOnDemand {
+			insertIntoModuleGroup(module)
+		}
 		for _, fd := range module.newDirectDeps {
 			fd.reverseDeps = append(fd.reverseDeps, module)
 			// AddVariationDependency allows adding a dependency on itself, but only if
@@ -4739,6 +4846,9 @@ func (c *Context) visitAllModuleVariants(module *moduleInfo,
 
 func (c *Context) visitAllModuleInfos(visit func(*moduleInfo)) {
 	for _, moduleGroup := range c.sortedModuleGroups() {
+		if moduleGroup.passive {
+			continue
+		}
 		for _, module := range moduleGroup.modules {
 			visit(module)
 		}
