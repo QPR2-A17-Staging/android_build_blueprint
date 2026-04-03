@@ -102,6 +102,8 @@ type Module interface {
 	// case.
 	Name() string
 
+	BaseModuleName() string
+
 	// GenerateBuildActions is called by the Context that created the Module
 	// during its generate phase.  This call should generate all Ninja build
 	// actions (rules, pools, and build statements) needed to build the module.
@@ -1352,6 +1354,10 @@ type SimpleName struct {
 }
 
 func (s *SimpleName) Name() string {
+	return s.Properties.Name
+}
+
+func (s *SimpleName) BaseModuleName() string {
 	return s.Properties.Name
 }
 

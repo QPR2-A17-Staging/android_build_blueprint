@@ -252,9 +252,7 @@ type Context struct {
 	// If splitAllVariants is true, all variants will be created upfront rather than on-demand.
 	splitAllVariants bool
 
-	// index of the first mutator that supports partial analysis.
-	mutatorIndexPartialAnalysis int
-	partialAnalysisTargets      []string
+	partialAnalysisTargets []string
 }
 
 type orderOnlyStringsInfo struct {
@@ -3475,21 +3473,29 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 			}
 		}
 		c.mutatorIndexAfterLastCreateModule = mutatorIndexAfterLastCreateModule + 1
-		c.mutatorIndexPartialAnalysis = mutatorIndexPartialAnalysis + 1
+
+		// Make sure the two indexes are identical
+		if mutatorIndexPartialAnalysis > 0 && mutatorIndexAfterLastCreateModule > 0 &&
+			mutatorIndexPartialAnalysis != c.mutatorIndexAfterLastCreateModule {
+			panic(fmt.Sprintf("the indexes used by VoD and partial analysis are different: %d %d",
+				c.mutatorIndexAfterLastCreateModule, mutatorIndexPartialAnalysis))
+		}
 
 		for _, mutatorGroup := range mutatorGroups {
-			if mutatorGroup[0].index == c.mutatorIndexPartialAnalysis && len(c.partialAnalysisTargets) > 0 {
+			if mutatorGroup[0].index == c.mutatorIndexAfterLastCreateModule && len(c.partialAnalysisTargets) > 0 {
 				targetMap := make(map[string]bool, len(c.partialAnalysisTargets))
 				for _, t := range c.partialAnalysisTargets {
 					targetMap[t] = false
 				}
-
 				foundCount := 0
 				for _, m := range c.moduleGroups {
-					if alreadyFound, isTarget := targetMap[m.name]; isTarget {
+					// Use the module name from blueprint file to identify all the decorated
+					// modules such as "prebuilt_" and "_sysprop_library".
+					baseName := m.modules[0].logicModule.BaseModuleName()
+					if alreadyFound, isTarget := targetMap[baseName]; isTarget {
 						m.passive.Store(false)
 						if !alreadyFound {
-							targetMap[m.name] = true
+							targetMap[baseName] = true
 							foundCount++
 						}
 					} else {
