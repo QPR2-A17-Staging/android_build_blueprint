@@ -3548,7 +3548,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 				}
 			}
 		}
-		if module.startedMutator == c.mutatorIndexAfterLastCreateModule {
+		if (module.startedMutator == c.mutatorIndexAfterLastCreateModule) && !c.GetSplitAllVariants() {
 			// Store core module info after the final CreateModule mutator.
 			// This ensures that storeCoreModuleInfo is called on modules
 			// created using CreateModule.
