@@ -435,7 +435,7 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 		onDemandVariantInfo := t.mutator.TransitionInfoFromVariation(variant)
 		mc.context.setModuleTransitionInfo(mc.module, t, onDemandVariantInfo)
 		// TODO (b/448182248): remove the image special case.
-		if t.name == "image" || t.name == "arch" {
+		if t.name == "image" || t.name == "arch" || t.name == "os" {
 			mc.module.sortIndex =
 				sortIndexBuffer*mc.module.sortIndex +
 					slices.Index(mc.module.createdOnDemandSupportedSplits, onDemandVariantInfo)
@@ -467,10 +467,13 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 		mc.context.convertDepsToVariation(mc.module, 0,
 			chooseDepByIndexes(mc.mutator.name, outgoingTransitionCache))
 		mc.context.setModuleTransitionInfo(mc.module, t, transitionInfos[0])
+		if t.name == "image" || t.name == "arch" || t.name == "os" {
+			mc.module.sortIndex = sortIndexBuffer * mc.module.sortIndex
+		}
 	} else {
 		modules := mc.createVariationsWithTransition(variations, outgoingTransitionCache)
 		for i, module := range modules {
-			if t.name == "image" || t.name == "arch" {
+			if t.name == "image" || t.name == "arch" || t.name == "os" {
 				// TODO (b/448182248): remove the image special case.
 				module.sortIndex = sortIndexBuffer*module.sortIndex + i
 			}
