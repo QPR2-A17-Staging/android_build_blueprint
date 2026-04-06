@@ -3407,6 +3407,15 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
 			deps = append(deps, extraDeps...)
 		}
 
+		if !c.GetSplitAllVariants() {
+			// No more depenedencies can be requested at this stage.
+			// Unset coreModuleInfo to reduce memory usage.
+			emptyModuleInfo := moduleInfo{}
+			for _, g := range c.moduleGroups {
+				g.coreModuleInfo = emptyModuleInfo
+			}
+		}
+
 		var depsModules []string
 		depsModules, errs = c.generateModuleBuildActions(config, c.liveGlobals)
 		if len(errs) > 0 {
