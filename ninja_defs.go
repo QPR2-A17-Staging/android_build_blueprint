@@ -126,6 +126,7 @@ type HostTool struct {
 }
 
 type hostToolCachedResult struct {
+	name       string
 	value      string
 	deps       []string
 	orderOnlys []string
@@ -138,10 +139,7 @@ type hostToolInner struct {
 	f     func(config any) (HostToolParams, error)
 }
 
-// Gets the value (the string to put in the command line) and deps of this host tool.
-// Generally, you shouldn't call this, you should pass the HostTool to a blueprint.NewCommand().
-// However in some cases where we build a command from strings it's necessary.
-func (h *HostTool) GetValueAndDeps(config any) (string, []string, []string, error) {
+func (h *HostTool) readAndWriteCache(config any) hostToolCachedResult {
 	h.inner.mu.Lock()
 	defer h.inner.mu.Unlock()
 
@@ -150,21 +148,36 @@ func (h *HostTool) GetValueAndDeps(config any) (string, []string, []string, erro
 	}
 
 	if res, ok := h.inner.cache[config]; ok {
-		return res.value, res.deps, res.orderOnlys, res.err
+		return res
 	}
 
 	params, err := h.inner.f(config)
 	res := hostToolCachedResult{
+		name:       params.Name,
 		value:      params.Value,
 		deps:       params.Deps,
 		orderOnlys: params.OrderOnlys,
 		err:        err,
 	}
 	h.inner.cache[config] = res
+	return res
+}
+
+// Gets the value (the string to put in the command line) and deps of this host tool.
+// Generally, you shouldn't call this, you should pass the HostTool to a blueprint.NewCommand().
+// However in some cases where we build a command from strings it's necessary.
+func (h *HostTool) GetValueAndDeps(config any) (string, []string, []string, error) {
+	res := h.readAndWriteCache(config)
 	return res.value, res.deps, res.orderOnlys, res.err
 }
 
+func (h *HostTool) Name(config any) (string, error) {
+	res := h.readAndWriteCache(config)
+	return res.name, res.err
+}
+
 type HostToolParams struct {
+	Name       string
 	Value      string
 	Deps       []string
 	OrderOnlys []string
