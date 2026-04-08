@@ -241,7 +241,7 @@ var validUnpackTestCases = []struct {
 			&struct {
 				Nested struct {
 					Foo string `allowNested:"true"`
-				} `blueprint:"filter(allowNested:\"true\")"`
+				} `test:"filter(allowNested:\"true\")"`
 				Bar bool
 				Baz []string
 			}{

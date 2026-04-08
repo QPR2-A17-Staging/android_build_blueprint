@@ -39,6 +39,40 @@ func HasTag(field reflect.StructField, name, value string) bool {
 	return false
 }
 
+var validTags = map[string]map[string]bool{
+	"android": {
+		"arch_variant":               true,
+		"path":                       true,
+		"path_common_os":             true,
+		"path_device_common":         true,
+		"path_device_first":          true,
+		"path_device_first_prefer32": true,
+		"path_host_common":           true,
+		"path_host_first":            true,
+		"path_host_second":           true,
+		"replace_instead_of_append":  true,
+		"variant_prepend":            true,
+	},
+	"blueprint": {
+		"allow_configurable_in_provider": true,
+		"mutated":                        true,
+	},
+}
+
+func checkValidTags(field reflect.StructField) {
+	for name, validValues := range validTags {
+		tag, ok := field.Tag.Lookup(name)
+		if !ok {
+			continue
+		}
+		for _, v := range strings.Split(tag, ",") {
+			if !validValues[v] {
+				panic(fmt.Errorf("unknown tag %s:%s for %s", name, v, field.Name))
+			}
+		}
+	}
+}
+
 // PropertyIndexesWithTag returns the indexes of all properties (in the form used by reflect.Value.FieldByIndex) that
 // are tagged with the given key and value, including ones found in embedded structs or pointers to structs.
 func PropertyIndexesWithTag(ps interface{}, key, value string) [][]int {
