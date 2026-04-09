@@ -3530,13 +3530,17 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				mutatorIndexPartialAnalysis = mutatorGroups[i][0].index
 			}
 		}
-		c.mutatorIndexAfterLastCreateModule = mutatorIndexAfterLastCreateModule + 1
 
-		// Make sure the two indexes are identical
-		if mutatorIndexPartialAnalysis > 0 && mutatorIndexAfterLastCreateModule > 0 &&
-			mutatorIndexPartialAnalysis != c.mutatorIndexAfterLastCreateModule {
-			panic(fmt.Sprintf("the indexes used by VoD and partial analysis are different: %d %d",
-				c.mutatorIndexAfterLastCreateModule, mutatorIndexPartialAnalysis))
+		// Make sure the partial index is greater than the last create index.
+		if mutatorIndexPartialAnalysis >= 0 &&
+			mutatorIndexAfterLastCreateModule > mutatorIndexPartialAnalysis {
+			panic(fmt.Sprintf("the partial analysis index is before the last mutator that creates modules: %d %d",
+				mutatorIndexAfterLastCreateModule, mutatorIndexPartialAnalysis))
+		}
+		// Some tests rely on c.mutatorIndexPartialAnalysis to be 0 since they don't set the
+		// UsesCreate explicitly.
+		if mutatorIndexPartialAnalysis >= 0 {
+			c.mutatorIndexAfterLastCreateModule = mutatorIndexPartialAnalysis
 		}
 
 		for _, mutatorGroup := range mutatorGroups {
