@@ -1027,8 +1027,8 @@ func TestAccessProviderFromOnDemandVariant(t *testing.T) {
 
 type transitionTestMutator struct{}
 
-func (transitionTestMutator) TransitionInfoFromVariation(s string) TransitionInfo {
-	return testTransitionInfo(s)
+func (transitionTestMutator) TransitionInfoFromVariation(s string) (TransitionInfo, error) {
+	return testTransitionInfo(s), nil
 }
 
 type testTransitionInfo string

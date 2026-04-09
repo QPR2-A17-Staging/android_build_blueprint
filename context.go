@@ -2433,7 +2433,11 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 		var outgoingTransitionInfo TransitionInfo
 		if explicitlyRequested {
 			sourceVariation := variant.get(transitionMutator.name)
-			outgoingTransitionInfo = transitionMutator.mutator.TransitionInfoFromVariation(sourceVariation)
+			var err error
+			outgoingTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(sourceVariation)
+			if err != nil {
+				panic(err)
+			}
 		} else {
 			// Apply the outgoing transition if it was not explicitly requested.
 			var srcTransitionInfo TransitionInfo
