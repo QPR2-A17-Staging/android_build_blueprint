@@ -3469,9 +3469,11 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
 			return
 		}
 
+		c.BeginEvent("gc")
 		pprof.Do(c.Context, pprof.Labels("blueprint", "GC"), func(ctx context.Context) {
 			runtime.GC()
 		})
+		c.EndEvent("gc")
 
 		var depsSingletons []string
 		depsSingletons, errs = c.generateSingletonBuildActions(config, c.singletonInfo, c.liveGlobals)
