@@ -457,6 +457,10 @@ func (group *moduleGroup) registerSupportedVariants(mutatorName string, infos Tr
 // Feasibility of on-demand variant request will be determined subsequently by using `applyTransitions`
 // across a sliding window on the on-demand variant.
 func (group *moduleGroup) searchOnDemandVariant(onDemandVariants variationMap, far bool, atMutatorIndex int, transitionMutators []*transitionMutatorImpl) bool {
+	if group.passive {
+		return true
+	}
+
 	for _, mutator := range transitionMutators {
 		if atMutatorIndex >= mutator.mutatorIndex {
 			if _, exists := group.supportedVariantsOnDemand[mutator.name]; exists {
@@ -2644,7 +2648,6 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 
 	return foundDep, newVariant, nil
 }
-
 func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
 	tag DependencyTag, depName string, far bool) (*moduleInfo, []error) {
 	if _, ok := tag.(BaseDependencyTag); ok {
@@ -3914,7 +3917,6 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			// created using CreateModule.
 			mctx.storeCoreModuleInfo()
 		}
-		module.newlyActivated = false
 
 		mutatorContextPool.Put(mctx)
 		mctx = nil
@@ -4079,6 +4081,20 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	// Add the on-demand variant into its module group.
 	// Since there can be inter-variant deps, it needs to be inserted before its inter-variant rdep.
 	insertIntoModuleGroup := func(module *moduleInfo) {
+		if !module.createdOnDemand {
+			return
+		}
+		if module.group.passive {
+			// Module shouldn't have been split for passive module
+			if len(module.group.modules) != 1 {
+				panic(fmt.Errorf("passive module group has more than one module: %s %d", module.group.name, len(module.group.modules)))
+			}
+			if len(module.group.modules[0].variant.variations.variations) == 0 {
+				module.group.modules = []*moduleInfo{module}
+				return
+			}
+			panic(fmt.Errorf("passive module has non-default variant: %s %v", module, module.group.modules[0].variant.variations.variations))
+		}
 		isInterVariantDep := false
 		// Check reverseDeps to see if inter-variant rdep exists.
 		for _, rdep := range module.reverseDeps {
@@ -4105,9 +4121,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 
 	for _, module := range onDemandModules {
 		moduleGroupsWithOnDemandModules[module.group] = true
-		if module.createdOnDemand {
-			insertIntoModuleGroup(module)
-		}
+		insertIntoModuleGroup(module)
 		for _, fd := range module.newDirectDeps {
 			fd.reverseDeps = append(fd.reverseDeps, module)
 			// AddVariationDependency allows adding a dependency on itself, but only if
@@ -4130,6 +4144,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		module.newOnDemandReverseDeps = nil
 		module.createdOnDemandSupportedSplits = nil
 		module.group.cachedVariantsOnDemand = nil
+		module.group.passive = false
 	}
 
 	for g := range moduleGroupsWithOnDemandModules {
