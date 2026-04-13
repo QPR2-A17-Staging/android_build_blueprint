@@ -491,6 +491,7 @@ type GoBinary struct {
 			Srcs     []string
 			TestSrcs []string
 		}
+		Runtime_host_tool_deps []string
 	}
 
 	installPath string
