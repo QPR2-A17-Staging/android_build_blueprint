@@ -931,6 +931,9 @@ type singletonInfo struct {
 	name      string
 	parallel  bool
 
+	// Whether this singleton supports partial analysis.
+	supportsPartial bool
+
 	// set during PrepareBuildActions
 	actionDefs                   localBuildActions
 	subninjas                    []string
@@ -945,6 +948,19 @@ type singletonInfo struct {
 	// singleton might depend on, we can decide if the input of the GenerateBuildAction
 	// has any change, and skip the execution of it if there is no change.
 	providerValueHashes []proptools.Hash
+}
+
+type SingletonHandle interface {
+	SupportsPartial() SingletonHandle
+}
+
+type singletonHandle struct {
+	info *singletonInfo
+}
+
+func (h *singletonHandle) SupportsPartial() SingletonHandle {
+	h.info.supportsPartial = true
+	return h
 }
 
 type mutatorInfo struct {
@@ -1083,19 +1099,23 @@ type SingletonFactory func() Singleton
 // The singleton type names given here must be unique for the context.  The
 // factory function should be a named function so that its package and name can
 // be included in the generated Ninja file for debugging purposes.
-func (c *Context) RegisterSingletonType(name string, factory SingletonFactory, parallel bool) {
+func (c *Context) RegisterSingletonType(name string, factory SingletonFactory, parallel bool) SingletonHandle {
 	for _, s := range c.singletonInfo {
 		if s.name == name {
 			panic(fmt.Errorf("singleton %q is already registered", name))
 		}
 	}
 
-	c.singletonInfo = append(c.singletonInfo, &singletonInfo{
+	info := &singletonInfo{
 		factory:   factory,
 		singleton: factory(),
 		name:      name,
 		parallel:  parallel,
-	})
+	}
+
+	c.singletonInfo = append(c.singletonInfo, info)
+
+	return &singletonHandle{info}
 }
 
 func (c *Context) SetNameInterface(i NameInterface) {
@@ -4350,6 +4370,12 @@ func (c *Context) WriteIncrementalDebugInfo(filename string, modules []*moduleIn
 
 func (c *Context) generateOneSingletonBuildActions(config interface{},
 	info *singletonInfo, liveGlobals *liveTracker) ([]string, []error) {
+
+	if len(c.partialAnalysisTargets) > 0 && !info.supportsPartial {
+		info.startedGenerateBuildActions = true
+		info.finishedGenerateBuildActions = true
+		return nil, nil
+	}
 
 	var deps []string
 	var errs []error
