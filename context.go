@@ -934,6 +934,9 @@ type singletonInfo struct {
 	// Whether this singleton supports partial analysis.
 	supportsPartial bool
 
+	// Tool modules this singleton depends on.
+	toolDeps []string
+
 	// set during PrepareBuildActions
 	actionDefs                   localBuildActions
 	subninjas                    []string
@@ -952,6 +955,7 @@ type singletonInfo struct {
 
 type SingletonHandle interface {
 	SupportsPartial() SingletonHandle
+	AddToolDeps(tools ...string) SingletonHandle
 }
 
 type singletonHandle struct {
@@ -960,6 +964,11 @@ type singletonHandle struct {
 
 func (h *singletonHandle) SupportsPartial() SingletonHandle {
 	h.info.supportsPartial = true
+	return h
+}
+
+func (h *singletonHandle) AddToolDeps(tools ...string) SingletonHandle {
+	h.info.toolDeps = append(h.info.toolDeps, tools...)
 	return h
 }
 
@@ -3683,6 +3692,13 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				targetMap := make(map[string]bool, len(c.partialAnalysisTargets))
 				for _, t := range c.partialAnalysisTargets {
 					targetMap[t] = false
+				}
+				for _, sinfo := range c.singletonInfo {
+					if sinfo.supportsPartial {
+						for _, t := range sinfo.toolDeps {
+							targetMap[t] = false
+						}
+					}
 				}
 				foundCount := 0
 				var requested []*moduleInfo

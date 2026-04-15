@@ -216,6 +216,11 @@ type SingletonContext interface {
 	// GetModuleProxy returns a module with the given name and variations, from the root namespace.
 	// It may return a nil ModuleProxy if the module doesn't exist.
 	GetModuleProxy(moduleName string, variant []Variation) ModuleProxy
+
+	// AddToolDependencies registers dependencies on module names. These dependencies are only used
+	// to ensure the modules are active during partial analysis, and do not create a formal build-time
+	// edge in Ninja.
+	AddToolDependencies(tools ...string)
 }
 
 type SingletonProxy struct {
@@ -574,4 +579,8 @@ func (s *singletonContext) OtherModuleNamespace(module ModuleOrProxy) Namespace 
 
 func (s *singletonContext) GetModuleProxy(moduleName string, variant []Variation) ModuleProxy {
 	return ModuleProxy{s.context.getModule(moduleName, variant)}
+}
+
+func (s *singletonContext) AddToolDependencies(tools ...string) {
+	s.singleton.toolDeps = append(s.singleton.toolDeps, tools...)
 }
