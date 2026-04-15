@@ -1142,6 +1142,7 @@ func (mctx *mutatorContext) AddDependency(module Module, tag DependencyTag, deps
 			// Pausing not supported by this mutator, new dependencies can't be returned.
 			di = nil
 		}
+		finalDepInfo := di
 		if di != nil && di.createdOnDemand {
 			modInfo.directDeps = append(modInfo.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
 			modInfo.newOnDemandReverseDeps = append(modInfo.newOnDemandReverseDeps, reverseDep{
@@ -1151,8 +1152,9 @@ func (mctx *mutatorContext) AddDependency(module Module, tag DependencyTag, deps
 					tag,
 				},
 			})
+			finalDepInfo = di.createdOnDemandReplaceWith
 		}
-		depInfos = append(depInfos, ModuleProxy{di})
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
@@ -1232,6 +1234,7 @@ func (mctx *mutatorContext) AddVariationDependencies(variations []Variation, tag
 			// Pausing not supported by this mutator, new dependencies can't be returned.
 			di = nil
 		}
+		finalDepInfo := di
 		if di != nil && di.createdOnDemand {
 			mctx.module.directDeps = append(mctx.module.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
 			mctx.module.newOnDemandReverseDeps = append(mctx.module.newOnDemandReverseDeps, reverseDep{
@@ -1241,8 +1244,9 @@ func (mctx *mutatorContext) AddVariationDependencies(variations []Variation, tag
 					tag,
 				},
 			})
+			finalDepInfo = di.createdOnDemandReplaceWith
 		}
-		depInfos = append(depInfos, ModuleProxy{di})
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
@@ -1260,6 +1264,7 @@ func (mctx *mutatorContext) AddFarVariationDependencies(variations []Variation, 
 			// Pausing not supported by this mutator, new dependencies can't be returned.
 			di = nil
 		}
+		finalDepInfo := di
 		if di != nil && di.createdOnDemand {
 			mctx.module.directDeps = append(mctx.module.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
 			mctx.module.newOnDemandReverseDeps = append(mctx.module.newOnDemandReverseDeps, reverseDep{
@@ -1269,8 +1274,9 @@ func (mctx *mutatorContext) AddFarVariationDependencies(variations []Variation, 
 					tag,
 				},
 			})
+			finalDepInfo = di.createdOnDemandReplaceWith
 		}
-		depInfos = append(depInfos, ModuleProxy{di})
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
