@@ -3136,18 +3136,17 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 				pauseMap[response.pause.until] = append(pauseMap[response.pause.until], response.pause)
 				pausedWorkers++
 				activeModules--
-			}
 
-			// If a dependency is created on demand, add it to the queue for processing.
-			// The main coordinator goroutine will be responsible for deduping on demand variant
-			// requested from multiple rdeps.
-			if response.pause.until.createdOnDemand {
-				queue = append(queue, response.pause.until)
-				toVisit++
-				hung[response.pause.until] = true
-				queuedModules++
+				// If a dependency is created on demand, add it to the queue for processing.
+				// The main coordinator goroutine will be responsible for deduping on demand variant
+				// requested from multiple rdeps.
+				if _, exists := hung[response.pause.until]; !exists && response.pause.until.createdOnDemand {
+					queue = append(queue, response.pause.until)
+					toVisit++
+					hung[response.pause.until] = true
+					queuedModules++
+				}
 			}
-
 		}
 
 		// Each time a response has been handled check if there is work that can now be queued.
@@ -3730,6 +3729,10 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 					onDemandModules:     []*moduleInfo{module},
 					onDemandReverseDeps: module.newOnDemandReverseDeps,
 				}
+			} else {
+				// Pause till the chosen variant has been ramped up to the current mutator.
+				// This ensures that rdeps do not resume early.
+				pause(moduleReplaceWith)
 			}
 			module.createdOnDemandReplaceWith = moduleReplaceWith
 			return false
