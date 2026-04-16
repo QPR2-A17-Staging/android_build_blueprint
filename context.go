@@ -552,7 +552,7 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 
 // Initialize the properties of the on demand variant and
 // re-run the completed mutators on this newly created module.
-func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) {
+func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) []reverseDep {
 	pause := func(dep *moduleInfo) {
 		if dep.createdOnDemand {
 			// Transitive variant on demand.
@@ -585,6 +585,8 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 		newmodule.properties = newproperties
 	}
 
+	var reverseDeps []reverseDep
+
 	for index, mi := range c.mutatorInfo {
 		if index < fromMutatorIndex {
 			continue
@@ -606,9 +608,11 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 			mi.bottomUpMutator(mctx)
 		}
 		newmodule.finishedMutator = index
-		if len(mctx.reverseDeps) > 0 || len(mctx.replace) > 0 || len(mctx.rename) > 0 {
-			panic("TODO (b/448182009): Add support for AddReverseDependency, ReplaceDependency, Rename")
+		if len(mctx.replace) > 0 || len(mctx.rename) > 0 {
+			panic("TODO (b/448182009): Add support for ReplaceDependency, Rename")
 		}
+
+		reverseDeps = append(reverseDeps, mctx.reverseDeps...)
 
 		// The module has been mutated till the current mutator.
 		// Do not mutate further.
@@ -621,6 +625,8 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 			break
 		}
 	}
+
+	return reverseDeps
 }
 
 type moduleInfo struct {
@@ -3724,8 +3730,9 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			}
 			moduleReplaceWith := <-moduleReplaceWithCh
 			if module == moduleReplaceWith {
-				c.rerunMutatorsOnVariantOnDemand(module, c.mutatorIndexAfterLastCreateModule, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
+				reverseDeps := c.rerunMutatorsOnVariantOnDemand(module, c.mutatorIndexAfterLastCreateModule, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
 				globalStateCh <- globalStateChange{
+					reverse:             reverseDeps,
 					onDemandModules:     []*moduleInfo{module},
 					onDemandReverseDeps: module.newOnDemandReverseDeps,
 				}

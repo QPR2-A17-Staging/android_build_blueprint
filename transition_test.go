@@ -844,6 +844,81 @@ func TestNoPreviewOfFutureStateOfOnDemandVariants(t *testing.T) {
 	assertOneErrorMatches(t, errs, `Can't get value of provider \*blueprint.providerTestMutatorInfo before mutator provider_mutator finished`)
 }
 
+// A2 is a normal variant, and adds a reverse dep to B2 (on-demand variant)
+func TestReverseDependencyToOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		// A_other is same as A, but exists to check that we do not create dup on-demand variants of B
+		transition_module {
+			name: "A_other",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+
+
+		transition_module {
+			name: "B",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`,
+		false,
+		nil,
+	)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "B", []string{"1", "2"})
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "1"), "A(1)", "A_other(1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "2"), "A(2)", "A_other(2)")
+}
+
+// A2 is a normal variant, and adds a reverse dep to B2 (on-demand variant)
+// B2 itself adds a reverse dep to C2 (another on-demand variant)
+func TestReverseDependencyFromOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		transition_module {
+			name: "A_other",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		transition_module {
+			name: "B",
+			split: ["1"],
+			split_on_demand: ["2"],
+			post_transition_reverse_deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`,
+		false,
+		nil,
+	)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "B", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "C", []string{"1", "2"})
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "2"), "A(2)", "A_other(2)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2"), "B(2)")
+}
+
 type transitionTestMutator struct{}
 
 func (transitionTestMutator) TransitionInfoFromVariation(s string) TransitionInfo {

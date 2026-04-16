@@ -1215,6 +1215,14 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
 		return
 	}
 
+	if found != nil && found.createdOnDemand {
+		// Technically, the dependency should not be blocked on the reverse dep,
+		// but using pause made it easier to queue the on-demand variants, and
+		// have a resolved `createdOnDemandReplaceWith` pointer.
+		mctx.pause(found)
+		found = found.createdOnDemandReplaceWith
+	}
+
 	mctx.reverseDeps = append(mctx.reverseDeps, reverseDep{
 		found,
 		depInfo{mctx.module, tag},
