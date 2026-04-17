@@ -919,6 +919,62 @@ func TestReverseDependencyFromOnDemandVariant(t *testing.T) {
 	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2"), "B(2)")
 }
 
+// Check that providers of on-demand variant is accessible in the same mutator pass.
+// The dependency graph of interest is
+//
+// A1 (normal)            A_other1(normal)
+//
+//	|                         |
+//	|                         |
+//	v                         |
+//
+// B1 (on-demand) <--------------
+func TestAccessProviderFromOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	_, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1"],
+		}
+		transition_module {
+			name: "A_other",
+			split: ["1"],
+		}
+		transition_module {
+			name: "B",
+			split: ["2"],
+			split_on_demand: ["1"],
+		}
+	`,
+		false,
+		func(ctx *Context) {
+			ctx.RegisterBottomUpMutator("provider_mutator", func(mctx BottomUpMutatorContext) {
+				if t, ok := mctx.Module().(*transitionModule); ok {
+					SetProvider(mctx, providerTestMutatorInfoProvider, &providerTestMutatorInfo{
+						Values: []string{t.properties.Mutated},
+					})
+				}
+			})
+			ctx.RegisterBottomUpMutator("add_dep_mutator", func(mctx BottomUpMutatorContext) {
+				if mctx.ModuleName() == "A" || mctx.ModuleName() == "A_other" {
+					deps := mctx.AddDependency(mctx.Module(), nil, "B")
+					if len(deps) != 1 {
+						mctx.ModuleErrorf("expected 1 dep, got %d", len(deps))
+					}
+					val, ok := mctx.OtherModuleProvider(deps[0], providerTestMutatorInfoProvider)
+					if !ok {
+						mctx.ModuleErrorf("provider not found on on-demand variant")
+						return
+					}
+					if val.(*providerTestMutatorInfo).Values[0] != "1" {
+						mctx.ModuleErrorf("expected provider value \"1\", got %q", val.(*providerTestMutatorInfo).Values[0])
+					}
+				}
+			})
+		})
+	assertNoErrors(t, errs)
+}
+
 type transitionTestMutator struct{}
 
 func (transitionTestMutator) TransitionInfoFromVariation(s string) TransitionInfo {
