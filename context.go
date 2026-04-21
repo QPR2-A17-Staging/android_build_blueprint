@@ -1699,8 +1699,7 @@ func (c *Context) WalkBlueprintsFiles(rootDir string, filePaths []string,
 		blueprintsSet[blueprint.fileName] = true
 		activeCount++
 		deps = append(deps, blueprint.fileName)
-		visitorWaitGroup.Add(1)
-		go func() {
+		visitorWaitGroup.Go(func() {
 			file, blueprints, deps, errs := c.openAndParse(blueprint.fileName, blueprint.Scope, rootDir,
 				&blueprint)
 			if len(errs) > 0 {
@@ -1726,8 +1725,7 @@ func (c *Context) WalkBlueprintsFiles(rootDir string, filePaths []string,
 			if blueprint.doneVisiting != nil {
 				close(blueprint.doneVisiting)
 			}
-			visitorWaitGroup.Done()
-		}()
+		})
 	}
 
 	foundParseableBlueprint := func(blueprint fileParseContext) {
@@ -4420,13 +4418,11 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 			// Skip any singletons registered with parallel=false.
 			continue
 		}
-		wg.Add(1)
-		go func(inf *singletonInfo) {
-			defer wg.Done()
-			newDeps, newErrs := c.generateOneSingletonBuildActions(config, inf, liveGlobals)
+		wg.Go(func() {
+			newDeps, newErrs := c.generateOneSingletonBuildActions(config, info, liveGlobals)
 			depsCh <- newDeps
 			errsCh <- newErrs
-		}(info)
+		})
 	}
 	wg.Wait()
 
@@ -4440,10 +4436,7 @@ func (c *Context) calculateProvidersHashes() {
 	c.providerValueHashes = make([]proptools.Hash, len(providerRegistry))
 	var wg sync.WaitGroup
 	for i := range len(providerRegistry) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			var providerHashes []proptools.Hash
 			// For singleton providers we collect provider hashes from singletons.
 			if providerRegistry[i].mutator != singletonTag {
@@ -4458,7 +4451,7 @@ func (c *Context) calculateProvidersHashes() {
 			if err != nil {
 				panic(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -5704,9 +5697,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 		shardedModules := proptools.ShardByCount(modules, len(files))
 		for i, batchModules := range shardedModules {
 			file := files[i]
-			wg.Add(1)
-			go func(file string, batchModules []*moduleInfo) {
-				defer wg.Done()
+			wg.Go(func() {
 				f, err := pathtools.OpenWithTruncateOnClose(c.fs, JoinPath(c.SrcDir(), file))
 				if err != nil {
 					errorCh <- fmt.Errorf("error opening Ninja file shard: %s", err)
@@ -5730,14 +5721,12 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 				if err != nil {
 					errorCh <- err
 				}
-			}(file, batchModules)
+			})
 			nw.Subninja(file)
 		}
 
 		if c.GetIncrementalEnabled() {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				parallelVisitSimple(slices.Values(modules), parallelVisitLimit,
 					func(m *moduleInfo, _ int) []error {
 						if !m.incrementalRestored {
@@ -5745,7 +5734,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 						}
 						return nil
 					})
-			}()
+			})
 		}
 
 		go func() {
@@ -5788,8 +5777,7 @@ func parallelVisitSimple(moduleIter iter.Seq[*moduleInfo], limit int, visit func
 		close(toProcess)
 	}()
 	for i := 0; i < limit; i++ {
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			var errors []error
 			for m := range toProcess {
 				errors = append(errors, visit(m.module, m.index)...)
@@ -5797,8 +5785,7 @@ func parallelVisitSimple(moduleIter iter.Seq[*moduleInfo], limit int, visit func
 			if len(errors) > 0 {
 				errorCh <- errors
 			}
-			wg.Done()
-		}()
+		})
 	}
 	go func() {
 		wg.Wait()
@@ -6468,11 +6455,9 @@ func (this *Context) InitializeModuleDebugInfoCollection(filename string) func()
 
 	this.moduleDebugDataChannel = make(chan []byte, 10)
 	var wg sync.WaitGroup
-	wg.Add(1)
 
-	go func() {
+	wg.Go(func() {
 		defer f.Close()
-		defer wg.Done()
 
 		needComma := false
 		f.WriteString("{\n\"modules\": [\n")
@@ -6487,7 +6472,7 @@ func (this *Context) InitializeModuleDebugInfoCollection(filename string) func()
 		}
 
 		f.WriteString("\n]\n}")
-	}()
+	})
 
 	return func() {
 		close(this.moduleDebugDataChannel)
