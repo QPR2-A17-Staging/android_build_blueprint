@@ -117,9 +117,10 @@ var (
 
 	verifySerializers = pctx.StaticRule("generateSerializers",
 		blueprint.RuleParams{
-			Command:     "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
-			CommandDeps: []string{"$gobGenCmd", "${toybox}"},
-			Description: "generate serializers $out",
+			Command:         "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
+			CommandDeps:     []string{"$gobGenCmd", "${toybox}"},
+			Description:     "generate serializers $out",
+			SandboxDisabled: true,
 		})
 
 	test = pctx.StaticRule("test",
