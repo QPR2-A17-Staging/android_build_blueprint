@@ -125,9 +125,10 @@ var (
 
 	test = pctx.StaticRule("test",
 		blueprint.RuleParams{
-			Command:     "$goTestRunnerCmd -p $pkgSrcDir -f $out -- $in -test.short",
-			CommandDeps: []string{"$goTestRunnerCmd"},
-			Description: "test $pkg",
+			Command:         "$goTestRunnerCmd -p $pkgSrcDir -f $out -- $in -test.short",
+			CommandDeps:     []string{"$goTestRunnerCmd"},
+			Description:     "test $pkg",
+			SandboxDisabled: true,
 		},
 		"pkg", "pkgSrcDir")
 

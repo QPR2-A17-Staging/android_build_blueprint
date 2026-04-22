@@ -16,7 +16,9 @@
 package bpdoc
 
 import (
+	_ "embed"
 	"html/template"
+	"os"
 	"reflect"
 	"runtime"
 	"testing"
@@ -105,13 +107,19 @@ type tagTestProps struct {
 	} `tag1:"b,c"`
 }
 
+//go:embed reader_test.go
+var readerTestContents string
 var pkgPath string
 var pkgFiles map[string][]string
 var moduleTypeNameFactories map[string]reflect.Value
 var moduleTypeNamePropertyStructs map[string][]interface{}
 
-func init() {
-	pc, filename, _, _ := runtime.Caller(0)
+func TestMain(m *testing.M) {
+	os.Exit(innerTestMain(m))
+}
+
+func innerTestMain(m *testing.M) int {
+	pc, _, _, _ := runtime.Caller(0)
 	fn := runtime.FuncForPC(pc)
 
 	var err error
@@ -120,8 +128,23 @@ func init() {
 		panic(err)
 	}
 
+	// When tests are run in a sandbox, we can't just pass the path to
+	// reader_test.go as it is in the source tree. So instead, embed reader_test.go
+	// at build time, and write it out to a temp file at runtime.
+	tmpFile, err := os.CreateTemp("", "reader_test_*.go")
+	if err != nil {
+		panic(err)
+	}
+	if _, err := tmpFile.WriteString(readerTestContents); err != nil {
+		panic(err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		panic(err)
+	}
+	defer os.Remove(tmpFile.Name())
+
 	pkgFiles = map[string][]string{
-		pkgPath: {filename},
+		pkgPath: {tmpFile.Name()},
 	}
 
 	factories := map[string]factoryFn{"foo": fooFactory, "bar": barFactory}
@@ -133,6 +156,8 @@ func init() {
 		_, structs := factory()
 		moduleTypeNamePropertyStructs[name] = structs
 	}
+
+	return m.Run()
 }
 
 func TestModuleTypeDocs(t *testing.T) {
