@@ -15,4 +15,7 @@ bootstrap_go_package {
         "properties_test.go",
         "reader_test.go",
     ],
+    embedSrcs: [
+        "reader_test.go",
+    ],
 }
