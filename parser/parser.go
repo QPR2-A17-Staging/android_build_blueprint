@@ -138,7 +138,7 @@ func newParser(r io.Reader) *parser {
 	p := &parser{}
 	p.scanner.Init(r)
 	p.scanner.Error = func(sc *scanner.Scanner, msg string) {
-		p.errorf(msg)
+		p.errorf("%s", msg)
 	}
 	p.scanner.Mode = scanner.ScanIdents | scanner.ScanInts | scanner.ScanStrings |
 		scanner.ScanRawStrings | scanner.ScanComments

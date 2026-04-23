@@ -3764,7 +3764,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 						err.addIn(in)
 						mctx.error(err)
 					} else {
-						mctx.error(newPanicErrorf(r, in))
+						mctx.error(newPanicErrorf(r, "%s", in))
 					}
 				}
 			}()
@@ -4116,7 +4116,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 							err.addIn(in)
 							mctx.error(err)
 						} else {
-							mctx.error(newPanicErrorf(r, in))
+							mctx.error(newPanicErrorf(r, "%s", in))
 						}
 					}
 				}()
@@ -4245,7 +4245,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 					err.addIn(in)
 					sctx.error(err)
 				} else {
-					sctx.error(newPanicErrorf(r, in))
+					sctx.error(newPanicErrorf(r, "%s", in))
 				}
 			}
 		}()

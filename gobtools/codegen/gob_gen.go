@@ -460,9 +460,9 @@ func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, str
 	beginMark := beginMarkPrefix + filepath.Base(source)
 	endMark := endMarkPrefix + filepath.Base(source)
 	fmt.Fprintln(&b, beginMark)
-	fmt.Fprintf(&b, initCodeBody.String())
+	fmt.Fprint(&b, initCodeBody.String())
 	for _, codeBody := range codeBodies {
-		fmt.Fprintf(&b, codeBody.String())
+		fmt.Fprint(&b, codeBody.String())
 		fmt.Fprintln(&b)
 	}
 	fmt.Fprintln(&b, endMark)
