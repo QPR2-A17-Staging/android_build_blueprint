@@ -552,7 +552,7 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 
 // Initialize the properties of the on demand variant and
 // re-run the completed mutators on this newly created module.
-func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) []reverseDep {
+func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) ([]reverseDep, []error) {
 	pause := func(dep *moduleInfo) {
 		if dep.createdOnDemand {
 			// Transitive variant on demand.
@@ -586,6 +586,7 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 	}
 
 	var reverseDeps []reverseDep
+	var errors []error
 
 	for index, mi := range c.mutatorInfo {
 		if index < fromMutatorIndex {
@@ -624,9 +625,13 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 		if newmodule.createdOnDemandIncompatible {
 			break
 		}
+
+		if len(mctx.errs) > 0 {
+			errors = append(errors, mctx.errs...)
+		}
 	}
 
-	return reverseDeps
+	return reverseDeps, errors
 }
 
 type moduleInfo struct {
@@ -3727,7 +3732,10 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			}
 			moduleReplaceWith := <-moduleReplaceWithCh
 			if module == moduleReplaceWith {
-				reverseDeps := c.rerunMutatorsOnVariantOnDemand(module, c.mutatorIndexAfterLastCreateModule, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
+				reverseDeps, errs := c.rerunMutatorsOnVariantOnDemand(module, c.mutatorIndexAfterLastCreateModule, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
+				if len(errs) > 0 {
+					errsCh <- errs
+				}
 				globalStateCh <- globalStateChange{
 					reverse:             reverseDeps,
 					onDemandModules:     []*moduleInfo{module},
