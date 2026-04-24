@@ -413,16 +413,79 @@ func (ps *PropertySet) ReplaceStrings(replacements map[string]string) error {
 
 func getRecursiveProperty(module *parser.Module, property *qualifiedProperty) (prop *parser.Property,
 	parent *parser.Map, err error) {
+	return getRecursivePropertyExpr(&module.Map, property.parts)
+}
 
-	parent, err = traverseToQualifiedPropertyParent(module, property, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	if parent == nil {
+func getRecursivePropertyExpr(expr parser.Expression, parts []string) (prop *parser.Property, parent *parser.Map, err error) {
+	if len(parts) == 0 {
 		return nil, nil, nil
 	}
-	if prop, found := parent.GetProperty(property.name()); found {
-		return prop, parent, nil
+
+	part := parts[0]
+
+	switch v := expr.(type) {
+	case *parser.Map:
+		if p, found := v.GetProperty(part); found {
+			if len(parts) == 1 {
+				return p, v, nil
+			}
+			return getRecursivePropertyExpr(p.Value, parts[1:])
+		}
+	case *parser.Select:
+		subParts := strings.Split(part, ",")
+
+		for _, c := range v.Cases {
+			match := false
+			if len(subParts) > 1 && len(c.Patterns) == len(subParts) {
+				match = true
+				for j, sp := range c.Patterns {
+					label := sp.Value.String()
+					if str, ok := sp.Value.(*parser.String); ok {
+						label = str.Value
+					}
+					targetLabel := subParts[j]
+					if targetLabel == "any" {
+						targetLabel = "__soong_conditions_any__"
+					} else if targetLabel == "default" {
+						targetLabel = "__soong_conditions_default__"
+					}
+					if label != targetLabel {
+						match = false
+						break
+					}
+				}
+			} else if len(subParts) == 1 {
+				for _, p := range c.Patterns {
+					label := p.Value.String()
+					if str, ok := p.Value.(*parser.String); ok {
+						label = str.Value
+					}
+					targetLabel := part
+					if targetLabel == "any" {
+						targetLabel = "__soong_conditions_any__"
+					} else if targetLabel == "default" {
+						targetLabel = "__soong_conditions_default__"
+					}
+					if label == targetLabel {
+						match = true
+						break
+					}
+				}
+			}
+
+			if match {
+				if len(parts) == 1 {
+					return &parser.Property{Name: part, Value: c.Value}, nil, nil
+				}
+				return getRecursivePropertyExpr(c.Value, parts[1:])
+			}
+		}
+	case *parser.Operator:
+		p, m, err := getRecursivePropertyExpr(v.Args[0], parts)
+		if err == nil && p != nil {
+			return p, m, nil
+		}
+		return getRecursivePropertyExpr(v.Args[1], parts)
 	}
 
 	return nil, nil, nil

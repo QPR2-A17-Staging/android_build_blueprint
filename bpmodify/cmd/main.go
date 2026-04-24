@@ -40,6 +40,7 @@ var (
 	setBool            *string
 	replaceProperty    = new(replacements)
 	configFile         = flag.String("config", "", "path to JSON file containing batch operations (- for stdin)")
+	validate           = flag.Bool("validate", false, "validate AST after modification without writing")
 )
 
 type BatchOperation struct {
@@ -268,6 +269,15 @@ func processFile(filename string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	if *validate {
+		_, err = bpmodify.NewBlueprint(filename, res)
+		if err != nil {
+			return fmt.Errorf("validation failed for %s: %s", filename, err)
+		}
+		fmt.Fprintf(out, "%s: Valid\n", filename)
+		return nil
+	}
 	if *list {
 		fmt.Fprintln(out, filename)
 	}
@@ -352,15 +362,16 @@ func main() {
 			return
 		}
 	} else {
-		if len(targetedModules.idents) == 0 {
-			report(fmt.Errorf("-m parameter is required"))
+		if len(targetedModules.idents) == 0 && !*validate {
+			report(fmt.Errorf("either -m, -config, or -validate parameter is required"))
 			return
 		}
 
-		if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil {
-			report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property or -str parameter is required"))
+		if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil && !*validate {
+			report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property, -str, or -validate parameter is required"))
 			return
 		}
+
 		if *removeProperty && (len(addIdents.idents) > 0 || len(removeIdents.idents) > 0 || setString != nil || addLiteral != nil || (*replaceProperty).size() > 0) {
 			report(fmt.Errorf("-remove-property cannot be used with other parameter(s)"))
 			return

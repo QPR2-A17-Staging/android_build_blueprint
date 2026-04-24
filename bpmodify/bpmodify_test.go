@@ -680,6 +680,128 @@ func TestBpModify(t *testing.T) {
 				must(props.ReplaceStrings(map[string]string{"baz": "baz2"}))
 			},
 		},
+		{
+			name: "mutate select case",
+			input: `
+			cc_foo {
+				name: "foo",
+				srcs: select(soong_config_variable("my_namespace", "my_var"), {
+					"foo": ["a.cpp"],
+					default: ["b.cpp"],
+				}),
+			}
+			`,
+			output: `
+			cc_foo {
+				name: "foo",
+				srcs: select(soong_config_variable("my_namespace", "my_var"), {
+					"foo": [
+						"a.cpp",
+						"c.cpp",
+					],
+					default: ["b.cpp"],
+				}),
+			}
+			`,
+			modified: true,
+			f: func(bp *Blueprint) {
+				props := must2(bp.ModulesByName("foo").GetProperty("srcs.foo"))
+				must(props.AddStringToList("c.cpp"))
+			},
+		},
+		{
+			name: "mutate appended select",
+			input: `
+			cc_foo {
+				name: "foo",
+				srcs: select(os(), {
+					"linux": ["a.cpp"],
+					default: ["b.cpp"],
+				}) + select(arch(), {
+					"arm": ["c.cpp"],
+					default: ["d.cpp"],
+				}),
+			}
+			`,
+			output: `
+			cc_foo {
+				name: "foo",
+				srcs: select(os(), {
+					"linux": [
+						"a.cpp",
+						"e.cpp",
+					],
+					default: ["b.cpp"],
+				}) + select(arch(), {
+					"arm": ["c.cpp"],
+					default: ["d.cpp"],
+				}),
+			}
+			`,
+			modified: true,
+			f: func(bp *Blueprint) {
+				props := must2(bp.ModulesByName("foo").GetProperty("srcs.linux"))
+				must(props.AddStringToList("e.cpp"))
+			},
+		},
+		{
+			name: "mutate multivariable select",
+			input: `
+			cc_foo {
+				name: "foo",
+				srcs: select((arch(), os()), {
+					("arm", "linux"): ["a.cpp"],
+					(default, "windows"): ["b.cpp"],
+				}),
+			}
+			`,
+			output: `
+			cc_foo {
+				name: "foo",
+				srcs: select((arch(), os()), {
+					("arm", "linux"): [
+						"a.cpp",
+						"c.cpp",
+					],
+					(default, "windows"): ["b.cpp"],
+				}),
+			}
+			`,
+			modified: true,
+			f: func(bp *Blueprint) {
+				props := must2(bp.ModulesByName("foo").GetProperty("srcs.arm,linux"))
+				must(props.AddStringToList("c.cpp"))
+			},
+		},
+		{
+			name: "mutate any select",
+			input: `
+			cc_foo {
+				name: "foo",
+				srcs: select(soong_config_variable("ns", "var"), {
+					any @ my_var: ["a.cpp"],
+					default: ["b.cpp"],
+				}),
+			}
+			`,
+			output: `
+			cc_foo {
+				name: "foo",
+				srcs: select(soong_config_variable("ns", "var"), {
+					any @ my_var: [
+						"a.cpp",
+						"c.cpp",
+					],
+					default: ["b.cpp"],
+				}),
+			}
+			`,
+			modified: true,
+			f: func(bp *Blueprint) {
+				props := must2(bp.ModulesByName("foo").GetProperty("srcs.any"))
+				must(props.AddStringToList("c.cpp"))
+			},
+		},
 	}
 
 	for i, testCase := range testCases {

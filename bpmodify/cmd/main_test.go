@@ -641,3 +641,24 @@ func TestBatchOps(t *testing.T) {
 		t.Errorf("expected %q, got %q", output, out.String())
 	}
 }
+
+func TestValidate(t *testing.T) {
+	input := `
+		cc_foo {
+			name: "foo",
+		}
+	`
+	*validate = true
+	defer func() { *validate = false }()
+
+	out := &bytes.Buffer{}
+	err := processFile("Android.bp", strings.NewReader(input), out)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err.Error())
+	}
+
+	expected := "Android.bp: Valid\n"
+	if out.String() != expected {
+		t.Errorf("expected %q, got %q", expected, out.String())
+	}
+}
