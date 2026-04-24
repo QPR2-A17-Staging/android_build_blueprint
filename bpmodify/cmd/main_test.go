@@ -614,3 +614,30 @@ func TestReplacementsMultipleReplacedToSame(t *testing.T) {
 		t.FailNow()
 	}
 }
+
+func TestBatchOps(t *testing.T) {
+	input := `
+		cc_foo {
+			name: "foo",
+		}
+	`
+	output := `
+		cc_foo {
+			name: "foo",
+			foo: "bar",
+		}
+	`
+	batchOps = []BatchOperation{
+		{Module: "foo", Action: "set", Property: "foo", Value: "bar"},
+	}
+	defer func() { batchOps = nil }()
+
+	out := &bytes.Buffer{}
+	err := processFile("", strings.NewReader(input), out)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err.Error())
+	}
+	if simplifyModuleDefinition(out.String()) != simplifyModuleDefinition(output) {
+		t.Errorf("expected %q, got %q", output, out.String())
+	}
+}
