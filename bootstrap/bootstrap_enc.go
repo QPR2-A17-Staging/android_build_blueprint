@@ -46,6 +46,21 @@ func (r PackageInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 		}
 	}
 
+	if r.DirectSrcs == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.DirectSrcs)); err != nil {
+			return err
+		}
+		for val2 := 0; val2 < len(r.DirectSrcs); val2++ {
+			if err = gobtools.EncodeString(buf, r.DirectSrcs[val2]); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err = r.TransitivePkgRoot.EncodeString(ctx, buf); err != nil {
 		return err
 	}
@@ -53,12 +68,16 @@ func (r PackageInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	if err = r.TransitivePackageTarget.EncodeString(ctx, buf); err != nil {
 		return err
 	}
+
+	if err = r.TransitiveSrcs.EncodeString(ctx, buf); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r PackageInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":bootstrap.PackageInfo")
-	hasher.WriteInt(6)
+	hasher.WriteInt(8)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.PkgPath)
 	hasher.WriteString(":.string")
@@ -71,20 +90,34 @@ func (r PackageInfo) CustomHash(hasher *proptools.Hasher) error {
 		hasher.WriteString(":.string")
 		hasher.WriteString(r.TestTargets[val1])
 	}
-	val3 := func(hasher *proptools.Hasher, val2 string) error {
+	hasher.WriteString(":.[]string")
+	hasher.WriteInt(len(r.DirectSrcs))
+	for val2 := 0; val2 < len(r.DirectSrcs); val2++ {
 		hasher.WriteString(":.string")
-		hasher.WriteString(val2)
+		hasher.WriteString(r.DirectSrcs[val2])
+	}
+	val4 := func(hasher *proptools.Hasher, val3 string) error {
+		hasher.WriteString(":.string")
+		hasher.WriteString(val3)
 		return nil
 	}
-	if err := r.TransitivePkgRoot.Hash(hasher, "string", val3); err != nil {
+	if err := r.TransitivePkgRoot.Hash(hasher, "string", val4); err != nil {
 		return err
 	}
-	val5 := func(hasher *proptools.Hasher, val4 string) error {
+	val6 := func(hasher *proptools.Hasher, val5 string) error {
 		hasher.WriteString(":.string")
-		hasher.WriteString(val4)
+		hasher.WriteString(val5)
 		return nil
 	}
-	if err := r.TransitivePackageTarget.Hash(hasher, "string", val5); err != nil {
+	if err := r.TransitivePackageTarget.Hash(hasher, "string", val6); err != nil {
+		return err
+	}
+	val8 := func(hasher *proptools.Hasher, val7 string) error {
+		hasher.WriteString(":.string")
+		hasher.WriteString(val7)
+		return nil
+	}
+	if err := r.TransitiveSrcs.Hash(hasher, "string", val8); err != nil {
 		return err
 	}
 	return nil
@@ -123,11 +156,30 @@ func (r *PackageInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 		}
 	}
 
+	var val9 int
+	err = gobtools.DecodeInt(buf, &val9)
+	if err != nil {
+		return err
+	}
+	if val9 != -1 {
+		r.DirectSrcs = make([]string, val9)
+		for val10 := 0; val10 < int(val9); val10++ {
+			err = gobtools.DecodeString(buf, &r.DirectSrcs[val10])
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	if err = r.TransitivePkgRoot.DecodeString(ctx, buf); err != nil {
 		return err
 	}
 
 	if err = r.TransitivePackageTarget.DecodeString(ctx, buf); err != nil {
+		return err
+	}
+
+	if err = r.TransitiveSrcs.DecodeString(ctx, buf); err != nil {
 		return err
 	}
 

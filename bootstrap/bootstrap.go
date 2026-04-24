@@ -117,10 +117,9 @@ var (
 
 	verifySerializers = pctx.StaticRule("generateSerializers",
 		blueprint.RuleParams{
-			Command:         "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
-			CommandDeps:     []string{"$gobGenCmd", "${toybox}"},
-			Description:     "generate serializers $out",
-			SandboxDisabled: true,
+			Command:     "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
+			CommandDeps: []string{"$gobGenCmd", "${toybox}"},
+			Description: "generate serializers $out",
 		})
 
 	test = pctx.StaticRule("test",
@@ -281,9 +280,11 @@ type PackageInfo struct {
 	PkgRoot       string
 	PackageTarget string
 	TestTargets   []string
+	DirectSrcs    []string
 
 	TransitivePkgRoot       depset.DepSet[string]
 	TransitivePackageTarget depset.DepSet[string]
+	TransitiveSrcs          depset.DepSet[string]
 }
 
 var PackageProvider = blueprint.NewProvider[*PackageInfo]()
@@ -412,27 +413,29 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		return
 	}
 
-	incFlags, deps, _, _, transitivePkgRoot, transitivePackageTarget := collectGoDeps(ctx)
-
+	incFlags, deps, _, _, transitivePkgRoot, transitivePackageTarget, depsSrcs := collectGoDeps(ctx)
 	buildGoPackage(ctx, pkgRoot, g.properties.PkgPath, archiveFile,
-		srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps)
+		srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, depsSrcs.ToList())
 
 	blueprint.SetProvider(ctx, PackageProvider, &PackageInfo{
 		PkgPath:       g.properties.PkgPath,
 		PkgRoot:       pkgRoot,
 		PackageTarget: archiveFile,
 		TestTargets:   testResultFile,
+		DirectSrcs:    pathtools.PrefixPaths(srcs, ctx.ModuleDir()),
 
 		TransitivePkgRoot:       transitivePkgRoot,
 		TransitivePackageTarget: transitivePackageTarget,
+		TransitiveSrcs:          depsSrcs,
 	})
 }
 
 func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFlags, linkFlagsDeps []string,
-	transitivePkgRoot, transitivePackageTarget depset.DepSet[string]) {
+	transitivePkgRoot, transitivePackageTarget, transitiveSrcs depset.DepSet[string]) {
 
 	transitivePkgRootBuilder := depset.NewBuilder[string](depset.POSTORDER)
 	transitivePackageTargetBuilder := depset.NewBuilder[string](depset.POSTORDER)
+	transitiveSrcsBuilder := depset.NewBuilder[string](depset.POSTORDER)
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
@@ -442,11 +445,13 @@ func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFla
 			incFlagsDeps = append(incFlagsDeps, target)
 			transitivePkgRootBuilder.Direct(info.PkgRoot).Transitive(info.TransitivePkgRoot)
 			transitivePackageTargetBuilder.Direct(info.PackageTarget).Transitive(info.TransitivePackageTarget)
+			transitiveSrcsBuilder.Direct(info.DirectSrcs...).Transitive(info.TransitiveSrcs)
 		}
 	})
 
 	transitivePkgRoot = transitivePkgRootBuilder.Build()
 	transitivePackageTarget = transitivePackageTargetBuilder.Build()
+	transitiveSrcs = transitiveSrcsBuilder.Build()
 
 	linkFlagsDeps = transitivePackageTarget.ToList()
 	for _, libDir := range transitivePkgRoot.ToList() {
@@ -455,7 +460,11 @@ func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFla
 	return
 }
 
-func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string, archiveFile string) {
+// buildVerifySerializers creates a rule to verify that the serializers for the package are up to date.
+// It takes transitiveSrcs (sources from dependencies) as implicit dependencies to ensure that
+// a change in any dependency's source code will re-trigger the verification of this package's serializers,
+// ensuring correct incremental builds.
+func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string, transitiveSrcs []string, archiveFile string) {
 	var srcPaths []string
 	for _, src := range srcs {
 		srcPaths = append(srcPaths, filepath.Join(moduleSrcDir(ctx), src))
@@ -464,7 +473,7 @@ func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      verifySerializers,
 		Inputs:    srcPaths,
-		Implicits: []string{archiveFile},
+		Implicits: append([]string{archiveFile}, transitiveSrcs...),
 		Outputs:   []string{outputFile},
 	})
 }
@@ -581,9 +590,9 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
 		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs)
 
-	incFlags, deps, linkFlags, linkFlagsDeps, _, _ := collectGoDeps(ctx)
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps)
+	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
 	linkArgs := map[string]string{}
 	if len(linkFlags) > 0 {
@@ -670,7 +679,7 @@ func generateEmbedcfgFile(ctx blueprint.ModuleContext, files []string, srcDir st
 
 func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string,
-	incFlags []string, deps []string) {
+	incFlags []string, deps []string, transitiveSrcs []string) {
 
 	srcDir := moduleSrcDir(ctx)
 	srcFiles := pathtools.PrefixPaths(srcs, srcDir)
@@ -696,7 +705,7 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 
 	if ctx.Config().(BootstrapConfig).IsBootstrap() {
 		verifySerializers := archiveFile + ".verify_serializers"
-		buildVerifySerializers(ctx, verifySerializers, srcs, archiveFile)
+		buildVerifySerializers(ctx, verifySerializers, srcs, transitiveSrcs, archiveFile)
 		validations = append(validations, verifySerializers)
 	}
 
@@ -741,10 +750,10 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 	testFile := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
 
-	incFlags, deps, linkFlags, linkFlagsDeps, _, _ := collectGoDeps(ctx)
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
 	buildGoPackage(ctx, testRoot, pkgPath, testPkgArchive,
-		append(srcs, testSrcs...), genSrcs, embedSrcs, incFlags, deps)
+		append(srcs, testSrcs...), genSrcs, embedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:    goTestMain,
