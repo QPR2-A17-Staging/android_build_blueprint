@@ -752,7 +752,7 @@ type commonIncrementalInfo struct {
 	// hasUnrestoredProvider is true when the module has been restored from the cache and the provider
 	// (indexed in the same order as providerRegistry) exists in the cache but has not yet been
 	// restored.
-	hasUnrestoredProvider []bool
+	hasUnrestoredProvider []atomic.Bool
 	providerRestoreLock   sync.Mutex
 	buildActionCacheKey   *DataCacheKey
 	globCache             []globResultCache
@@ -4375,13 +4375,13 @@ func (c *Context) restoreSingleton(info *singletonInfo) {
 		}
 	}
 
-	info.incrementalRestored = true
 	info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
-	info.hasUnrestoredProvider = make([]bool, len(providerRegistry))
+	info.hasUnrestoredProvider = make([]atomic.Bool, len(providerRegistry))
 	for _, provider := range data.ProviderHashes {
-		info.hasUnrestoredProvider[provider.Id.id] = true
+		info.hasUnrestoredProvider[provider.Id.id].Store(true)
 		info.providerInitialValueHashes[provider.Id.id] = provider.Hash
 	}
+	info.incrementalRestored = true
 }
 
 func (c *Context) generateParallelSingletonBuildActions(config interface{},
@@ -5338,7 +5338,7 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 				if m.providerInitialValueHashes[i] != hash {
 					errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set", providerRegistry[i].typ, m.Name()))
 				}
-			} else if m.providerInitialValueHashes[i] != proptools.ZeroHash && !m.hasUnrestoredProvider[i] {
+			} else if m.providerInitialValueHashes[i] != proptools.ZeroHash && !m.hasUnrestoredProvider[i].Load() {
 				// This should be unreachable, because in setProvider we check if the provider has already been set.
 				errors = append(errors, fmt.Errorf("provider %q on module %q was unset somehow, this is an internal error", providerRegistry[i].typ, m.Name()))
 			}
