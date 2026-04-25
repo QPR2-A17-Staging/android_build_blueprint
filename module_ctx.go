@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"text/scanner"
 
 	"github.com/google/blueprint/parser"
@@ -170,7 +171,7 @@ func (m ModuleProxy) IsNil() bool {
 
 type IncrementalMetricsInfo struct {
 	IncrementalRestored        bool
-	HasUnrestoredProvider      []bool
+	HasUnrestoredProvider      []atomic.Bool
 	ProviderInitialValueHashes []proptools.Hash
 	IncrementalSupported       bool
 }

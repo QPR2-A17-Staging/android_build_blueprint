@@ -280,27 +280,25 @@ func maybeRestoreProviders(c *Context, m *commonIncrementalInfo, provider *provi
 		return
 	}
 
-	if m.incrementalRestored && m.hasUnrestoredProvider[provider.id] {
-		func() {
-			m.providerRestoreLock.Lock()
-			defer m.providerRestoreLock.Unlock()
-			if m.hasUnrestoredProvider[provider.id] {
-				p, err := c.keyValueStoreCache.readProvider(c.EncContext, m.providerInitialValueHashes[provider.id], provider)
-				if err != nil {
-					panic(err)
-				}
-				if m.providers == nil {
-					m.providers = make([]any, len(providerRegistry))
-				}
-				if m.providers[provider.id] != nil {
-					panic(fmt.Sprintf("Value of provider %s is already set", provider.typ))
-				}
-				if p.Value != nil {
-					m.providers[provider.id] = p.Value
-				}
-				m.hasUnrestoredProvider[provider.id] = false
+	if m.incrementalRestored && m.hasUnrestoredProvider[provider.id].Load() {
+		m.providerRestoreLock.Lock()
+		defer m.providerRestoreLock.Unlock()
+		if m.hasUnrestoredProvider[provider.id].Load() {
+			p, err := c.keyValueStoreCache.readProvider(c.EncContext, m.providerInitialValueHashes[provider.id], provider)
+			if err != nil {
+				panic(err)
 			}
-		}()
+			if m.providers == nil {
+				m.providers = make([]any, len(providerRegistry))
+			}
+			if m.providers[provider.id] != nil {
+				panic(fmt.Sprintf("Value of provider %s is already set", provider.typ))
+			}
+			if p.Value != nil {
+				m.providers[provider.id] = p.Value
+			}
+			m.hasUnrestoredProvider[provider.id].Store(false)
+		}
 	}
 }
 

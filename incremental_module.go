@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/blueprint/gobtools"
 	"github.com/google/blueprint/proptools"
@@ -128,12 +129,11 @@ func (m *moduleInfo) restoreModuleBuildActions(ctx *Context) bool {
 		m.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
 	}
 
-	m.hasUnrestoredProvider = make([]bool, len(providerRegistry))
-	m.incrementalRestored = true
+	m.hasUnrestoredProvider = make([]atomic.Bool, len(providerRegistry))
 
 	for _, provider := range data.ProviderHashes {
 		m.providerInitialValueHashes[provider.Id.id] = provider.Hash
-		m.hasUnrestoredProvider[provider.Id.id] = true
+		m.hasUnrestoredProvider[provider.Id.id].Store(true)
 	}
 
 	m.orderOnlyStrings = data.OrderOnlyStrings
@@ -165,6 +165,7 @@ func (m *moduleInfo) restoreModuleBuildActions(ctx *Context) bool {
 		}
 	}
 
+	m.incrementalRestored = true
 	return true
 }
 
