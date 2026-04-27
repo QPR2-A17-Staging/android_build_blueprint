@@ -41,6 +41,7 @@ var (
 	replaceProperty    = new(replacements)
 	configFile         = flag.String("config", "", "path to JSON file containing batch operations (- for stdin)")
 	validate           = flag.Bool("validate", false, "validate AST after modification without writing")
+	showModule         = flag.Bool("show-module", false, "print the targeted module definition")
 )
 
 type BatchOperation struct {
@@ -103,6 +104,16 @@ func processBp(bp *bpmodify.Blueprint) error {
 		modules = bp.AllModules()
 	} else {
 		modules = bp.ModulesByName(targetedModules.idents...)
+	}
+	if *showModule {
+		defs, err := modules.GetModuleDefinitions()
+		if err != nil {
+			return err
+		}
+		for _, def := range defs {
+			fmt.Println(def)
+		}
+		return nil
 	}
 	if len(batchOps) > 0 {
 		for _, op := range batchOps {
@@ -265,6 +276,10 @@ func processFile(filename string, in io.Reader, out io.Writer) error {
 		return err
 	}
 
+	if *showModule {
+		return nil
+	}
+
 	res, err := bp.Bytes()
 	if err != nil {
 		return err
@@ -362,13 +377,13 @@ func main() {
 			return
 		}
 	} else {
-		if len(targetedModules.idents) == 0 && !*validate {
-			report(fmt.Errorf("either -m, -config, or -validate parameter is required"))
+		if len(targetedModules.idents) == 0 && !*validate && !*showModule {
+			report(fmt.Errorf("either -m, -config, -validate, or -show-module parameter is required"))
 			return
 		}
 
-		if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil && !*validate {
-			report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property, -str, or -validate parameter is required"))
+		if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil && !*validate && !*showModule {
+			report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property, -str, -validate, or -show-module parameter is required"))
 			return
 		}
 

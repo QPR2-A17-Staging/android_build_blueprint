@@ -118,6 +118,21 @@ type ModuleSet struct {
 	modules []*parser.Module
 }
 
+func (ms *ModuleSet) GetModuleDefinitions() ([]string, error) {
+	var defs []string
+	for _, m := range ms.modules {
+		dummyFile := &parser.File{
+			Defs: []parser.Definition{m},
+		}
+		data, err := parser.Print(dummyFile)
+		if err != nil {
+			return nil, err
+		}
+		defs = append(defs, string(data))
+	}
+	return defs, nil
+}
+
 // GetProperty returns a PropertySet that contains all properties with the given list of names
 // in all modules in the ModuleSet.  Requesting properties that do not exist is not an error.
 // It returns an error for a malformed property name, or if the requested property is nested
