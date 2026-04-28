@@ -231,8 +231,12 @@ func (t *transitionMutatorImpl) addRequiredVariation(m *moduleInfo, variation st
 
 	// This is only a consistency check. Leaking the variations of a transition
 	// mutator to another one could well lead to issues that are difficult to
-	// track down.
-	if m.currentTransitionMutator != "" && m.currentTransitionMutator != t.name {
+	// track down. Here we also check if the module's finishedMutator is smaller
+	// than the current one to tolerate stale transition state during partial
+	// analysis or VoD reruns. Dependencies that already finished this mutator
+	// skip the cleanup phase, so we only validate `currentTransitionMutator`
+	// for uncompleted modules.
+	if m.finishedMutator < t.mutatorIndex && m.currentTransitionMutator != "" && m.currentTransitionMutator != t.name {
 		panic(fmt.Errorf("transition mutator is %s in mutator %s", m.currentTransitionMutator, t.name))
 	}
 

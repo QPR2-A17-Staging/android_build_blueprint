@@ -68,6 +68,56 @@ func testTransitionAllowMissingDeps(bp string) (*Context, []error) {
 	})
 }
 
+func TestTransitionStaleStatePartialAnalysis(t *testing.T) {
+	// This test reproduces a scenario where a module is activated mid-build due to partial analysis.
+	// The rerun of mutators on the newly activated module triggers addRequiredVariation on
+	// a dependency that has already finished the mutator. This sets a stale
+	// currentTransitionMutator that would normally cause a panic in the next
+	// transition mutator's rerun.
+	bp := `
+		transition_module {
+			name: "A",
+		}
+		transition_module {
+			name: "B",
+			deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+		}
+	`
+	ctx := newContext()
+	ctx.MockFileSystem(map[string][]byte{
+		"Android.bp": []byte(bp),
+	})
+
+	ctx.RegisterModuleType("transition_module", newTransitionModule)
+
+	// Register a marker mutator and mark it as PrePartial to enable partial analysis.
+	ctx.RegisterBottomUpMutator("pre_partial", func(mctx BottomUpMutatorContext) {}).PrePartial()
+	ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+	// Register multiple transition mutators.
+	ctx.RegisterTransitionMutator("transition1", transitionTestMutator{})
+	ctx.RegisterTransitionMutator("transition2", transitionTestMutator{})
+
+	// Register a mutator that runs after transition2 to activate B.
+	ctx.RegisterBottomUpMutator("trigger_activation", func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "A" {
+			// Add a dependency on the passive module B.
+			// This triggers activation of B and rerun of all mutators on it.
+			mctx.AddDependency(mctx.Module(), nil, "B")
+		}
+	})
+	ctx.partialAnalysisTargets = []string{"A"}
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+}
+
 func assertNoErrors(t *testing.T, errs []error) {
 	t.Helper()
 	if len(errs) > 0 {
