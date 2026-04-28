@@ -116,7 +116,7 @@ type TransitionMutator interface {
 	// if the variation does not contain all the information from the TransitionInfo, in which case the
 	// TransitionMutator can panic in TransitionInfoFromVariation, and adding dependencies with explicit variations
 	// for this TransitionMutator is not supported.
-	TransitionInfoFromVariation(string) TransitionInfo
+	TransitionInfoFromVariation(string) (TransitionInfo, error)
 }
 
 type IncomingTransitionContext interface {
@@ -436,7 +436,10 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 	if mc.module.createdOnDemand {
 		variant, _ := mc.module.requestedOnDemandVariant.variations[t.name]
 		mc.module.variant = newVariant(mc.module, t.name, variant)
-		onDemandVariantInfo := t.mutator.TransitionInfoFromVariation(variant)
+		var onDemandVariantInfo TransitionInfo
+		if info, err := t.mutator.TransitionInfoFromVariation(variant); err == nil {
+			onDemandVariantInfo = info
+		}
 		mc.context.setModuleTransitionInfo(mc.module, t, onDemandVariantInfo)
 		// TODO (b/448182248): remove the image special case.
 		if t.name == "image" || t.name == "arch" || t.name == "os" {
