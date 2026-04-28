@@ -327,7 +327,7 @@ func validateSingletonProvider(s *singletonInfo, provider *providerKey) {
 }
 
 func (c *Context) mutatorFinishedForModule(mutator *mutatorInfo, m *moduleInfo) bool {
-	if m.createdOnDemand {
+	if m.createdOnDemand || m.newlyActivated {
 		return m.finishedMutator >= mutator.index
 	}
 	if c.finishedMutators[mutator.index] {
