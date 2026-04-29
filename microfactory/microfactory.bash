@@ -31,11 +31,12 @@ function build_go
 {
     # Increment when microfactory changes enough that it cannot rebuild itself.
     # For example, if we use a new command line argument that doesn't work on older versions.
-    local mf_version=3
+    local mf_version=4
 
     local mf_src="${BLUEPRINTDIR}/microfactory"
     local mf_bin="${BUILDDIR}/microfactory_$(uname)"
     local mf_version_file="${BUILDDIR}/.microfactory_$(uname)_version"
+    local mf_cache="${BUILDDIR}/.microfactory_$(uname)_cache/$(${GOROOT}/bin/go env GOOS)-$(${GOROOT}/bin/go env GOARCH)"
     local built_bin="${BUILDDIR}/$1"
     local from_src=1
 
@@ -60,7 +61,9 @@ function build_go
 
     rm -f "${BUILDDIR}/.$1.trace"
     # GOROOT must be absolute because `go run` changes the local directory
-    GOROOT=$(cd $GOROOT; pwd) ${mf_cmd} -b "${mf_bin}" \
+    GOROOT=$(cd $GOROOT; pwd) \
+    GOCACHE="${mf_cache}" \
+        ${mf_cmd} -b "${mf_bin}" \
             -pkg-path "github.com/google/blueprint=${BLUEPRINTDIR}" \
             -trimpath "${SRCDIR}" \
             ${EXTRA_ARGS} \
