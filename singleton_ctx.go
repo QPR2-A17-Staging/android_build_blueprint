@@ -17,7 +17,6 @@ package blueprint
 import (
 	"fmt"
 
-	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -189,10 +188,6 @@ type SingletonContext interface {
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
 	GlobWithDeps(pattern string, excludes []string) ([]string, error)
-
-	// Fs returns a pathtools.Filesystem that can be used to interact with files.  Using the Filesystem interface allows
-	// the singleton to be used in build system tests that run against a mock filesystem.
-	Fs() pathtools.FileSystem
 
 	// ModuleVariantsFromName returns the list of module variants named `name` in the same namespace as `referer`.
 	// Allows generating build actions for `referer` based on the metadata for `name` deferred until the singleton context.
@@ -529,10 +524,6 @@ func (s *singletonContext) GlobWithDeps(pattern string, excludes []string) ([]st
 		})
 	}
 	return result, err
-}
-
-func (s *singletonContext) Fs() pathtools.FileSystem {
-	return s.context.fs
 }
 
 func (s *singletonContext) ModuleVariantsFromName(referer ModuleProxy, name string) []ModuleProxy {
