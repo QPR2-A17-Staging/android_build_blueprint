@@ -25,7 +25,6 @@ import (
 	"text/scanner"
 
 	"github.com/google/blueprint/parser"
-	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -279,10 +278,6 @@ type EarlyModuleContext interface {
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
 	GlobWithDeps(pattern string, excludes []string) ([]string, error)
-
-	// Fs returns a pathtools.Filesystem that can be used to interact with files.  Using the Filesystem interface allows
-	// the module to be used in build system tests that run against a mock filesystem.
-	Fs() pathtools.FileSystem
 
 	// AddNinjaFileDeps adds dependencies on the specified files to the rule that creates the ninja manifest.  The
 	// primary builder will be rerun whenever the specified files are modified.
@@ -596,10 +591,6 @@ func (d *baseModuleContext) GlobWithDeps(pattern string,
 		}
 	}
 	return result, err
-}
-
-func (d *baseModuleContext) Fs() pathtools.FileSystem {
-	return d.context.fs
 }
 
 func (d *baseModuleContext) Namespace() Namespace {
