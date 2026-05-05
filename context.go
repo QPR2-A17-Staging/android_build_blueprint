@@ -449,32 +449,6 @@ func (group *moduleGroup) registerSupportedVariants(mutatorName string, infos Tr
 	group.supportedVariantsOnDemand[mutatorName] = append(group.supportedVariantsOnDemand[mutatorName], infos...)
 }
 
-// searchOnDemandVariant returns true if an on-demand variant creation should be attempted.
-// It uses the following heuristics.
-// 1. SplitOnDemand is non-nil for any mutator that precedes the Add.*Dependency request.
-// 2. No transition has occurred yet
-//
-// Feasibility of on-demand variant request will be determined subsequently by using `applyTransitions`
-// across a sliding window on the on-demand variant.
-func (group *moduleGroup) searchOnDemandVariant(onDemandVariants variationMap, far bool, atMutatorIndex int, transitionMutators []*transitionMutatorImpl) bool {
-	if group.passive {
-		return true
-	}
-
-	for _, mutator := range transitionMutators {
-		if atMutatorIndex >= mutator.mutatorIndex {
-			if _, exists := group.supportedVariantsOnDemand[mutator.name]; exists {
-				return true
-			}
-		}
-	}
-
-	if len(transitionMutators) > 0 && atMutatorIndex < transitionMutators[0].mutatorIndex {
-		return true
-	}
-	return false
-}
-
 // loadOrCreateVariantOnDemand returns an on-demand variant (if supported) or nil.
 // It reruns the completed transitions, applying Outgoing/Incoming transition to resolve the requested variant to a final variant.
 //
@@ -484,6 +458,9 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 	createVariantOnDemand := func() (*moduleInfo, []error) {
 		var variantOnDemand *moduleInfo
 		var errs []error
+		if possibleDeps.coreModuleInfo.factory == nil {
+			return variantOnDemand, errs
+		}
 		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
 		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
 		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
@@ -536,7 +513,6 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 // `runMutator` will be responsible for populating this variant using cloneLogicModule
 // and creating the dependency edges to this on demand variant.
 func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants variationMap) *moduleInfo {
-
 	newlogicmodule, newproperties := group.coreModuleInfo.factory()
 	newmodule := moduleInfo{
 		logicModule:              newlogicmodule,
@@ -2664,8 +2640,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 		}
 	}
 
-	if foundDep == nil &&
-		possibleDeps.searchOnDemandVariant(newVariantBeforeTransitions, far, mutatorIndex, c.transitionMutators) {
+	if foundDep == nil { // Check if the dependency can be created on-demand.
 		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos); variantOnDemand != nil {
 			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
 			foundDep.finishedMutator = mutatorIndex
