@@ -69,7 +69,6 @@ const OrderOnlyStringsCacheFile = "order_only_strings.gob"
 // build is action sandboxed.
 type sandboxConfig interface {
 	IsActionSandboxedBuild() bool
-	ActionSandboxMetrics() *SandboxMetrics
 }
 
 type SandboxedAction struct {
@@ -257,6 +256,8 @@ type Context struct {
 	// When true, findVariant will validate that `A -> B` variant resolution does not
 	// depend on any transitive dependencies of `B`
 	validateNoDepProviderAccessInVariationResolution bool
+
+	sandboxMetrics *SandboxMetrics
 }
 
 type orderOnlyStringsInfo struct {
@@ -6662,9 +6663,8 @@ func (c *Context) getModule(moduleName string, variant []Variation) *moduleInfo 
 // RecordSandboxMetrics visits all the rules and records their sandboxing state in the metrics.
 func (c *Context) RecordSandboxMetrics(config any) {
 	sbConfig := config.(sandboxConfig)
-	metrics := sbConfig.ActionSandboxMetrics()
 
-	if !sbConfig.IsActionSandboxedBuild() || metrics == nil {
+	if !sbConfig.IsActionSandboxedBuild() {
 		return
 	}
 	// We would get incorrect results if we recorded these metrics on an incremental analysis,
@@ -6672,6 +6672,8 @@ func (c *Context) RecordSandboxMetrics(config any) {
 	if c.GetIncrementalAnalysis() {
 		return
 	}
+
+	metrics := &SandboxMetrics{}
 
 	for rule, def := range c.globalRules {
 		name := c.nameTracker.Rule(rule)
@@ -6691,6 +6693,15 @@ func (c *Context) RecordSandboxMetrics(config any) {
 			metrics.updateSandboxMetrics(name, r.def_.Source, r.def_.SandboxDisabled)
 		}
 	}
+
+	c.sandboxMetrics = metrics
+}
+
+func (c *Context) GetSandboxMetrics() *SandboxMetrics {
+	if c.sandboxMetrics == nil {
+		panic("Cannot call GetSandboxMetrics() before metrics are recorded")
+	}
+	return c.sandboxMetrics
 }
 
 var fileHeaderTemplate = template.Must(template.New("fileHeader").Parse(
