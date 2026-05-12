@@ -6698,9 +6698,6 @@ func (c *Context) RecordSandboxMetrics(config any) {
 }
 
 func (c *Context) GetSandboxMetrics() *SandboxMetrics {
-	if c.sandboxMetrics == nil {
-		panic("Cannot call GetSandboxMetrics() before metrics are recorded")
-	}
 	return c.sandboxMetrics
 }
 
