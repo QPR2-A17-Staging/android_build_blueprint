@@ -327,7 +327,18 @@ func evaluateOperator(scope *Scope, operator rune, left, right Expression) (Expr
 			return nil, err
 		}
 	case *Select:
-		v.Append = r
+		curr := v
+		for curr.Append != nil {
+			if _, ok := curr.Append.(*Select); !ok {
+				curr.Append = &Select{
+					Cases: []*SelectCase{{
+						Value: curr.Append,
+					}},
+				}
+			}
+			curr = curr.Append.(*Select)
+		}
+		curr.Append = r
 	default:
 		return nil, fmt.Errorf("operator %c not supported on %v", operator, v)
 	}
