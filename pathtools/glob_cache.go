@@ -265,7 +265,9 @@ func checkIfGlobChanged(fs FileSystem, cachedGlob GlobResult, globsTimeMicros in
 	}
 
 	// Then rerun the glob and check if we got the same result as before.
-	result, err := glob(fs, cachedGlob.Pattern, cachedGlob.Excludes, FollowSymlinks)
+	// We use DontFollowSymlinks to match the behavior used when generating the cached glob results,
+	// ensuring consistent evaluation without following symlinks.
+	result, err := glob(fs, cachedGlob.Pattern, cachedGlob.Excludes, DontFollowSymlinks)
 	if err != nil {
 		return true, err
 	} else {

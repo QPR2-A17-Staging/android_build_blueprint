@@ -57,8 +57,10 @@ func (c *Context) glob(pattern string, excludes []string) ([]string, error) {
 		if cachedGlob, exists := c.restoredGlobsFromCache[key]; exists {
 			return globsMapEntry{result: cachedGlob}
 		}
-		// Get a globbed file list
-		g, err := c.fs.Glob(pattern, excludes, pathtools.FollowSymlinks)
+		// Get a globbed file list.
+		// Use pathtools.DontFollowSymlinks to prevent traversing into symlinked directories or matching symlinked files,
+		// ensuring hermeticity and preventing infinite loops or escaping the intended source tree boundaries.
+		g, err := c.fs.Glob(pattern, excludes, pathtools.DontFollowSymlinks)
 		if err != nil {
 			return globsMapEntry{err: err}
 		}
