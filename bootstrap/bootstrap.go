@@ -402,7 +402,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	testArchiveFile := filepath.Join(testRoot(ctx),
 		filepath.FromSlash(g.properties.PkgPath)+".a")
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
-		g.properties.PkgPath, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs)
+		g.properties.PkgPath, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
 	// Don't build for test-only packages
 	if len(srcs) == 0 && len(genSrcs) == 0 {
@@ -588,7 +588,7 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	}
 
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
-		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs)
+		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
 	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
@@ -720,7 +720,7 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 }
 
 func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
-	pkgPath string, srcs, genSrcs, testSrcs []string, embedSrcs []string) []string {
+	pkgPath string, srcs, genSrcs, testSrcs []string, embedSrcs []string, testData []string) []string {
 
 	var testDeps []string
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
@@ -744,6 +744,22 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	srcDir := moduleSrcDir(ctx)
 	testFiles := pathtools.PrefixPaths(testSrcs, srcDir)
+
+	var testDataPaths []string
+	for _, pattern := range testData {
+		paths, err := ctx.GlobWithDeps(filepath.Join(srcDir, pattern), nil)
+		if err != nil {
+			panic(err)
+		}
+		// Downstream build engines (Ninja/Siso) do not support standard directories as direct inputs.
+		// Siso's action sandboxing layer explicitly aborts mounting if an input resolves to a standard directory.
+		// Therefore, we filter out standard directories (ending with '/') while retaining files and directory symlinks.
+		for _, p := range paths {
+			if !strings.HasSuffix(p, "/") {
+				testDataPaths = append(testDataPaths, p)
+			}
+		}
+	}
 
 	mainFile := filepath.Join(testRoot, "test.go")
 	testArchive := filepath.Join(testRoot, "test.a")
@@ -792,6 +808,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		Rule:        test,
 		Outputs:     []string{testPassed},
 		Inputs:      []string{testFile},
+		Implicits:   testDataPaths,
 		Validations: testDeps,
 		Args: map[string]string{
 			"pkg":       pkgPath,
