@@ -423,6 +423,9 @@ type moduleGroup struct {
 
 	// Indicates the module group is not yet in the build graph.
 	passive bool
+
+	// createdByMutator is true if the module group was created by a mutator.
+	createdByMutator bool
 }
 
 func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
@@ -465,6 +468,7 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
 		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
 		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
+
 		if len(errs) > 0 || onDemandVariantForIncomingTransition.createdOnDemandIncompatible {
 			variantOnDemand = nil
 		} else {
@@ -472,8 +476,8 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 		}
 
 		return variantOnDemand, errs
-
 	}
+
 	if module.group == possibleDeps {
 		// inter-variant dep can cause a deadlock, so always compute.
 		return createVariantOnDemand()
@@ -515,7 +519,7 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 // and creating the dependency edges to this on demand variant.
 func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants variationMap) *moduleInfo {
 	newlogicmodule, newproperties := group.coreModuleInfo.factory()
-	newmodule := moduleInfo{
+	newmodule := &moduleInfo{
 		logicModule:              newlogicmodule,
 		properties:               newproperties,
 		factory:                  group.coreModuleInfo.factory,
@@ -525,10 +529,10 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 		relBlueprintsFile:        group.coreModuleInfo.relBlueprintsFile,
 		pos:                      group.coreModuleInfo.pos,
 	}
-	newmodule.createdOnDemandReplaceWith = &newmodule
-	newlogicmodule.setInfo(&newmodule)
+	newmodule.createdOnDemandReplaceWith = newmodule
+	newlogicmodule.setInfo(newmodule)
 
-	return &newmodule
+	return newmodule
 }
 
 // Initialize the properties of the on demand variant and
@@ -558,8 +562,12 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 		}
 	}
 
-	// initialize the properties from coreModuleInfo.
-	if fromMutatorIndex == c.mutatorIndexAfterLastCreateModule {
+	// Initialize module properties using coreModuleInfo.
+	// Modules created directly from .bp files start initialization from step 0.
+	// Modules spawned by other build modules only initialize from their point of
+	// creation; this prevents running mutators that executed prior to that point.
+	// In both scenarios, the state is restored from the core logic module.
+	if fromMutatorIndex == c.mutatorIndexAfterLastCreateModule || fromMutatorIndex == 0 {
 		newlogicmodule, newproperties := c.cloneLogicModule(&newmodule.group.coreModuleInfo)
 		newlogicmodule.setInfo(newmodule)
 		newmodule.logicModule = newlogicmodule
@@ -571,6 +579,13 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 
 	for index, mi := range c.mutatorInfo {
 		if index < fromMutatorIndex {
+			continue
+		}
+		if mi.skipRerunOnDemand {
+			if index > c.mutatorIndexAfterLastCreateModule {
+				panic(fmt.Errorf("mutator %s: SkipRerunOnDemand can only be used on mutators that run at or before the partial analysis boundary (index %d, partial boundary %d)",
+					mi.name, mi.index, c.mutatorIndexAfterLastCreateModule))
+			}
 			continue
 		}
 		newmodule.startedMutator = index
@@ -964,6 +979,7 @@ type mutatorInfo struct {
 	mutatesDependencies     bool
 	mutatesGlobalState      bool
 	prePartial              bool
+	skipRerunOnDemand       bool
 }
 
 func newContext() *Context {
@@ -1355,6 +1371,10 @@ type MutatorHandle interface {
 
 	PrePartial() MutatorHandle
 
+	// SkipRerunOnDemand marks the mutator as one that should be skipped during
+	// rerunMutatorsOnVariantOnDemand.
+	SkipRerunOnDemand() MutatorHandle
+
 	setTransitionMutator(impl *transitionMutatorImpl) MutatorHandle
 }
 
@@ -1390,6 +1410,11 @@ func (mutator *mutatorInfo) MutatesGlobalState() MutatorHandle {
 
 func (mutator *mutatorInfo) PrePartial() MutatorHandle {
 	mutator.prePartial = true
+	return mutator
+}
+
+func (mutator *mutatorInfo) SkipRerunOnDemand() MutatorHandle {
+	mutator.skipRerunOnDemand = true
 	return mutator
 }
 
@@ -1626,7 +1651,7 @@ loop:
 		case newErrs := <-errsCh:
 			errs = append(errs, newErrs...)
 		case module := <-moduleCh:
-			newErrs := c.addModule(module.moduleInfo)
+			newErrs := c.addModule(module.moduleInfo, false)
 			hookDeps = append(hookDeps, module.deps...)
 			if module.added != nil {
 				module.added <- struct{}{}
@@ -2294,7 +2319,7 @@ func processModuleDef(moduleDef *parser.Module,
 	return module, nil
 }
 
-func (c *Context) addModule(module *moduleInfo) []error {
+func (c *Context) addModule(module *moduleInfo, createdByMutator bool) []error {
 	name := module.logicModule.Name()
 	if name == "" {
 		return []error{
@@ -2306,8 +2331,9 @@ func (c *Context) addModule(module *moduleInfo) []error {
 	}
 
 	group := &moduleGroup{
-		name:    name,
-		modules: moduleList{module},
+		name:             name,
+		modules:          moduleList{module},
+		createdByMutator: createdByMutator,
 	}
 	module.group = group
 	namespace, errs := c.nameInterface.NewModule(
@@ -2431,10 +2457,12 @@ func blueprintDepsMutator(ctx BottomUpMutatorContext) {
 func (c *Context) applyTransitions(config any, module *moduleInfo, depTag DependencyTag, group *moduleGroup, variant variationMap,
 	requestedVariations []Variation, far bool, onDemandMatchingVariant *moduleInfo) (variationMap, []TransitionInfo, []error) {
 	// Initialize some variables that will be used to manage IncomingTransition context of on demand variants.
-	onDemandFromMutatorIndex := c.mutatorIndexAfterLastCreateModule
+	onDemandFromMutatorIndex := 0
+	if group.createdByMutator {
+		onDemandFromMutatorIndex = c.mutatorIndexAfterLastCreateModule
+	}
 
 	var moduleOutgoingTransitionInfos []TransitionInfo
-
 	for _, transitionMutator := range c.transitionMutators[:c.completedTransitionMutators] {
 		explicitlyRequested := slices.ContainsFunc(requestedVariations, func(variation Variation) bool {
 			return variation.Mutator == transitionMutator.name
@@ -2493,6 +2521,7 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 				}
 				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = outgoingTransitionInfo.Variation()
 			}
+
 			// Rerun till propagate mutator handle of the Transition mutator.
 			// transitionMutator.mutatorIndex corresponds to mutate.
 			// transitionMutator.mutatorIndex-1 corresponds to bottomUp handle of the transition mutator
@@ -3842,7 +3871,6 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		if module.splitModules != nil {
 			panic("split module found in sorted module list")
 		}
-
 		if module.createdOnDemand || module.newlyActivated {
 			// Send a request to the main coordinator goroutine to check
 			// if the previous mutators need to be run on this on demand variant.
@@ -3854,7 +3882,11 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			}
 			moduleReplaceWith := <-moduleReplaceWithCh
 			if module == moduleReplaceWith {
-				reverseDeps, errs := c.rerunMutatorsOnVariantOnDemand(module, c.mutatorIndexAfterLastCreateModule, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
+				startIndex := 0
+				if module.group.createdByMutator {
+					startIndex = c.mutatorIndexAfterLastCreateModule
+				}
+				reverseDeps, errs := c.rerunMutatorsOnVariantOnDemand(module, startIndex, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
 				if len(errs) > 0 {
 					errsCh <- errs
 				}
@@ -4067,7 +4099,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	}
 
 	for _, module := range newModules {
-		errs = c.addModule(module)
+		errs = c.addModule(module, true)
 		if len(errs) > 0 {
 			return nil, errs
 		}

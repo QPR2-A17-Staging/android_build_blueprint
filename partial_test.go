@@ -30,6 +30,7 @@ type partialModule struct {
 	}
 	visited    bool
 	topVisited bool
+	isVariant1 bool // true if the module is the "1" variation of partialTransitionMutator.
 }
 
 func (m *partialModule) GenerateBuildActions(ctx ModuleContext) {
@@ -187,8 +188,12 @@ func TestParallelVisit_PassiveModules(t *testing.T) {
 				visitedMap := make(map[string]bool)
 
 				for _, group := range ctx.moduleGroups {
-					for _, module := range group.modules {
-						visitedMap[module.Name()] = module.logicModule.(*partialModule).visited
+					if len(group.modules) > 0 {
+						for _, module := range group.modules {
+							visitedMap[module.Name()] = module.logicModule.(*partialModule).visited
+						}
+					} else {
+						visitedMap[group.name] = false
 					}
 				}
 
@@ -201,8 +206,12 @@ func TestParallelVisit_PassiveModules(t *testing.T) {
 					visitedMap = make(map[string]bool)
 
 					for _, group := range ctx.moduleGroups {
-						for _, module := range group.modules {
-							visitedMap[module.Name()] = module.logicModule.(*partialModule).topVisited
+						if len(group.modules) > 0 {
+							for _, module := range group.modules {
+								visitedMap[module.Name()] = module.logicModule.(*partialModule).topVisited
+							}
+						} else {
+							visitedMap[group.name] = false
 						}
 					}
 
@@ -235,4 +244,167 @@ func TestParallelVisit_PassiveModules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreatedByMutatorFlag(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+
+	ctx.RegisterBottomUpMutator("creator", func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "parsed" {
+			mctx.CreateModule(newPartialModule, "partial_module", &struct {
+				Name string
+			}{Name: "created"})
+		}
+	}).UsesCreateModule()
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`
+			partial_module {
+				name: "parsed",
+			}
+		`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+
+	parsedGroup := ctx.moduleGroupFromName("parsed", nil)
+	if parsedGroup == nil {
+		t.Fatal("Module 'parsed' not found")
+	}
+	if parsedGroup.createdByMutator {
+		t.Errorf("Module 'parsed' should not have createdByMutator flag set")
+	}
+
+	createdGroup := ctx.moduleGroupFromName("created", nil)
+	if createdGroup == nil {
+		t.Fatal("Module 'created' not found")
+	}
+	if !createdGroup.createdByMutator {
+		t.Errorf("Module 'created' should have createdByMutator flag set")
+	}
+}
+
+// partialTransitionInfo implements TransitionInfo for testing.
+type partialTransitionInfo struct {
+	varName string
+}
+
+func (p partialTransitionInfo) Variation() string {
+	return p.varName
+}
+
+// partialTransitionMutator is a TransitionMutator that supports SplitOnDemand,
+// used to test on-demand variant creation logic.
+type partialTransitionMutator struct {
+	splitOnDemand []string
+}
+
+func (p *partialTransitionMutator) Split(ctx BaseModuleContext) []TransitionInfo {
+	// Always create the empty variation.
+	return []TransitionInfo{partialTransitionInfo{""}}
+}
+
+func (p *partialTransitionMutator) SplitOnDemand(ctx BaseModuleContext) []TransitionInfo {
+	// Provide additional variations that can be created ad-hoc.
+	var res []TransitionInfo
+	for _, s := range p.splitOnDemand {
+		res = append(res, partialTransitionInfo{s})
+	}
+	return res
+}
+
+func (p *partialTransitionMutator) OutgoingTransition(ctx OutgoingTransitionContext, source TransitionInfo) TransitionInfo {
+	return source
+}
+
+func (p *partialTransitionMutator) IncomingTransition(ctx IncomingTransitionContext, incoming TransitionInfo) TransitionInfo {
+	return incoming
+}
+
+func (p *partialTransitionMutator) Mutate(ctx BottomUpMutatorContext, info TransitionInfo) {
+	// Mark if this is the "1" variation to help test logic.
+	if info.Variation() == "1" {
+		ctx.Module().(*partialModule).isVariant1 = true
+	}
+}
+
+func (p *partialTransitionMutator) TransitionInfoFromVariation(variation string) (TransitionInfo, error) {
+	return partialTransitionInfo{variation}, nil
+}
+
+// TestSkipRerunOnDemand_Validation verifies that registering a mutator with
+// SkipRerunOnDemand after the partial analysis boundary triggers a panic.
+func TestSkipRerunOnDemand_Validation(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+
+	// Define the boundary.
+	ctx.RegisterBottomUpMutator("boundary", func(mctx BottomUpMutatorContext) {}).PrePartial()
+
+	// Register an invalid mutator after the boundary.
+	ctx.RegisterBottomUpMutator("invalid", func(mctx BottomUpMutatorContext) {}).SkipRerunOnDemand()
+
+	ctx.RegisterTransitionMutator("v", &partialTransitionMutator{
+		splitOnDemand: []string{"1"},
+	})
+
+	ctx.RegisterBottomUpMutator("trigger", func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "a" {
+			mctx.AddVariationDependencies([]Variation{{"v", "1"}}, nil, "a")
+		}
+	})
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`partial_module { name: "a" }`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	if len(errs) == 0 {
+		t.Errorf("Expected errors in ResolveDependencies, but it succeeded")
+	} else {
+		found := false
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "SkipRerunOnDemand can only be used on mutators that run at or before the partial analysis boundary") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("Expected SkipRerunOnDemand error, but got: %v", errs)
+		}
+	}
+}
+
+// TestSkipRerunOnDemand_Valid verifies that SkipRerunOnDemand is allowed
+// for mutators running at or before the partial analysis boundary.
+func TestSkipRerunOnDemand_Valid(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+
+	// Valid: before the boundary.
+	ctx.RegisterBottomUpMutator("valid_before", func(mctx BottomUpMutatorContext) {}).SkipRerunOnDemand()
+
+	// Valid: at the boundary.
+	ctx.RegisterBottomUpMutator("boundary", func(mctx BottomUpMutatorContext) {}).PrePartial().SkipRerunOnDemand()
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`partial_module { name: "a" }`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
 }
