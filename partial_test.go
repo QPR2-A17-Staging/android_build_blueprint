@@ -447,7 +447,7 @@ func TestPartialAnalysis_SupportTargets(t *testing.T) {
 	ctx.MockFileSystem(mockFS)
 
 	ctx.SetPartialAnalysisTargets("target")
-	ctx.SetSupportAnalysisTargets([]string{"support"})
+	ctx.SetMandatoryAnalysisTargets([]string{"support"})
 
 	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
 	assertNoErrors(t, errs)
