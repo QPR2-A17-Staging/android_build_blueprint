@@ -1173,7 +1173,7 @@ func TestDeduplicateOrderOnlyDeps(t *testing.T) {
 				t.FailNow()
 			}
 			var modules []*moduleInfo
-			for module := range ctx.iterateAllVariants(true) {
+			for module := range ctx.iterateAllVariants() {
 				modules = append(modules, module)
 			}
 			actualPhonys := ctx.deduplicateOrderOnlyDeps(modules)

@@ -31,6 +31,7 @@ type partialModule struct {
 	visited    bool
 	topVisited bool
 	isVariant1 bool // true if the module is the "1" variation of partialTransitionMutator.
+	isVariant2 bool // true if the module is the "2" variation of partialTransitionMutator.
 }
 
 func (m *partialModule) GenerateBuildActions(ctx ModuleContext) {
@@ -328,9 +329,12 @@ func (p *partialTransitionMutator) IncomingTransition(ctx IncomingTransitionCont
 }
 
 func (p *partialTransitionMutator) Mutate(ctx BottomUpMutatorContext, info TransitionInfo) {
-	// Mark if this is the "1" variation to help test logic.
+	// Mark if this is the "1" or "2" variation to help test logic.
 	if info.Variation() == "1" {
 		ctx.Module().(*partialModule).isVariant1 = true
+	}
+	if info.Variation() == "2" {
+		ctx.Module().(*partialModule).isVariant2 = true
 	}
 }
 
@@ -407,4 +411,195 @@ func TestSkipRerunOnDemand_Valid(t *testing.T) {
 
 	_, errs = ctx.ResolveDependencies(nil)
 	assertNoErrors(t, errs)
+}
+
+type testSingleton struct {
+}
+
+func (s *testSingleton) GenerateBuildActions(ctx SingletonContext) {
+}
+
+func (s *testSingleton) IncrementalSupported() bool {
+	return false
+}
+
+// TestPartialAnalysis_SupportTargets verifies that modules listed in
+// supportAnalysisTargets and modules with "prebuilt_" prefix are activated
+// even if they are not in the transitive closure of partialAnalysisTargets.
+func TestPartialAnalysis_SupportTargets(t *testing.T) {
+	bp := `
+		partial_module { name: "target" }
+		partial_module { name: "support" }
+		partial_module { name: "prebuilt_foo" }
+		partial_module { name: "other" }
+	`
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+	// Trigger partial analysis logic by registering a PrePartial mutator.
+	ctx.RegisterBottomUpMutator("pre_partial", func(mctx BottomUpMutatorContext) {}).PrePartial()
+	ctx.RegisterBottomUpMutator("marker", func(mctx BottomUpMutatorContext) {
+		mctx.Module().(*partialModule).visited = true
+	})
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(bp),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	ctx.SetPartialAnalysisTargets("target")
+	ctx.SetSupportAnalysisTargets([]string{"support"})
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+
+	activeModules := make(map[string]bool)
+	for _, group := range ctx.moduleGroups {
+		if len(group.modules) > 0 {
+			activeModules[group.name] = true
+		}
+	}
+
+	expectedActive := map[string]bool{
+		"target":       true,
+		"support":      true,
+		"prebuilt_foo": true,
+		"other":        false,
+	}
+
+	for name, want := range expectedActive {
+		if got := activeModules[name]; got != want {
+			t.Errorf("module %q: expected active=%v, got %v", name, want, got)
+		}
+	}
+}
+
+// TestPartialAnalysis_SingletonToolDeps verifies that tool dependencies of
+// singletons that support partial analysis are automatically activated.
+func TestPartialAnalysis_SingletonToolDeps(t *testing.T) {
+	bp := `
+		partial_module { name: "tool" }
+		partial_module { name: "target" }
+	`
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+	ctx.RegisterBottomUpMutator("pre_partial", func(mctx BottomUpMutatorContext) {}).PrePartial()
+	ctx.RegisterBottomUpMutator("marker", func(mctx BottomUpMutatorContext) {
+		mctx.Module().(*partialModule).visited = true
+	})
+
+	ctx.RegisterSingletonType("partial_singleton", func() Singleton {
+		return &testSingleton{}
+	}, false).SupportsPartial().AddToolDeps("tool")
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(bp),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	ctx.SetPartialAnalysisTargets("target")
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+
+	activeModules := make(map[string]bool)
+	for _, group := range ctx.moduleGroups {
+		if len(group.modules) > 0 {
+			activeModules[group.name] = true
+		}
+	}
+
+	if !activeModules["tool"] {
+		t.Errorf("module 'tool' should be active because it is a tool dependency of a partial-supporting singleton")
+	}
+}
+
+// TestHasMutatorFinished_CurrentMutator verifies that HasMutatorFinished
+// returns false for the currently running mutator.
+func TestHasMutatorFinished_CurrentMutator(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+
+	// Use PrePartial to force m1 and m2 into different groups to test "finished" state.
+	ctx.RegisterBottomUpMutator("m1", func(mctx BottomUpMutatorContext) {
+		if mctx.HasMutatorFinished("m1") {
+			mctx.ModuleErrorf("m1 should not be finished while running m1")
+		}
+	}).PrePartial()
+
+	ctx.RegisterBottomUpMutator("m2", func(mctx BottomUpMutatorContext) {
+		if !mctx.HasMutatorFinished("m1") {
+			mctx.ModuleErrorf("m1 should be finished while running m2")
+		}
+		if mctx.HasMutatorFinished("m2") {
+			mctx.ModuleErrorf("m2 should not be finished while running m2")
+		}
+	})
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`partial_module { name: "a" }`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+}
+
+// TestOnDemandVariant_AdHocVariationsCacheKey verifies that the on-demand
+// variant cache key correctly includes requestedVariations, allowing
+// different ad-hoc variations of the same module to be created and cached
+// independently.
+func TestOnDemandVariant_AdHocVariationsCacheKey(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+
+	ctx.RegisterTransitionMutator("v", &partialTransitionMutator{
+		splitOnDemand: []string{"1", "2"},
+	})
+
+	ctx.RegisterBottomUpMutator("trigger", func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "a" && !mctx.Module().(*partialModule).isVariant1 && !mctx.Module().(*partialModule).isVariant2 {
+			// Trigger on-demand creation of "p" with variation "1" and "2".
+			// These should be distinct in the cache.
+			mctx.AddVariationDependencies([]Variation{{"v", "1"}}, nil, "p")
+			mctx.AddVariationDependencies([]Variation{{"v", "2"}}, nil, "p")
+		}
+	})
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`
+			partial_module { name: "a" }
+			partial_module { name: "p" }
+		`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+
+	pGroup := ctx.moduleGroupFromName("p", nil)
+	var v1, v2 bool
+	for _, m := range pGroup.modules {
+		if m.variant.variations.get("v") == "1" {
+			v1 = true
+		}
+		if m.variant.variations.get("v") == "2" {
+			v2 = true
+		}
+	}
+
+	if !v1 || !v2 {
+		t.Errorf("Expected both v:1 and v:2 variants for p, but got v1=%v, v2=%v", v1, v2)
+	}
 }

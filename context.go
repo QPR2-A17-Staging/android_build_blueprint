@@ -253,6 +253,8 @@ type Context struct {
 
 	partialAnalysisTargets []string
 
+	supportAnalysisTargets []string
+
 	// When true, findVariant will validate that `A -> B` variant resolution does not
 	// depend on any transitive dependencies of `B`
 	validateNoDepProviderAccessInVariationResolution bool
@@ -326,12 +328,9 @@ func (c *Context) ContainsIncludeTag(name string) bool {
 }
 
 // iterateAllVariants returns an iter.Seq that iterates over every variant of every module.
-func (c *Context) iterateAllVariants(partial bool) iter.Seq[*moduleInfo] {
+func (c *Context) iterateAllVariants() iter.Seq[*moduleInfo] {
 	return func(yield func(*moduleInfo) bool) {
 		for _, group := range c.moduleGroups {
-			if partial && group.passive {
-				continue
-			}
 			for _, module := range group.modules {
 				if !yield(module) {
 					return
@@ -498,6 +497,12 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 			variantSb.WriteString(oti.Variation())
 		}
 	}
+	for _, rqv := range requestedVariations {
+		variantSb.WriteString("-")
+		variantSb.WriteString(rqv.Mutator)
+		variantSb.WriteString("-")
+		variantSb.WriteString(rqv.Variation)
+	}
 
 	possibleDeps.variantOnDemandLock.Lock()
 	defer possibleDeps.variantOnDemandLock.Unlock()
@@ -538,31 +543,7 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 // Initialize the properties of the on demand variant and
 // re-run the completed mutators on this newly created module.
 func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) ([]reverseDep, []error) {
-	pause := func(dep *moduleInfo) {
-		if dep.createdOnDemand {
-			// Transitive variant on demand.
-			// Set `requestedOnDemandVariant` on this transitive dep.
-			// This will be used in the main coordinator goroutine to create the correct transition for this variant.
-			for _, transitionMutator := range c.transitionMutators[:c.completedTransitionMutators] {
-				if transitionMutator.mutatorIndex >=
-					dep.finishedMutator+3 { // TODO (b/448182248): Revisit partially transitioned on-demand variants.
-					// Copy requestedOnDemandVariant from rdep to dep on-demand modules.
-					// This will be done only for the transition mutators that have not yet
-					// been completed in rerunMutator.
-					// variation map for earlier transition mutators will be resolved by `findVariant`.
-					//
-					// TODO (spandandas): Does this handle transition mutators between
-					// newmodule.finishedMutator and c.completedTransitionMutators?
-					dep.requestedOnDemandVariant.set(transitionMutator.name, newmodule.requestedOnDemandVariant.get(transitionMutator.name))
-				}
-			}
-		}
-		if p != nil {
-			p(dep)
-		}
-	}
-
-	// Initialize module properties using coreModuleInfo.
+	// initialize the properties from coreModuleInfo.
 	// Modules created directly from .bp files start initialization from step 0.
 	// Modules spawned by other build modules only initialize from their point of
 	// creation; this prevents running mutators that executed prior to that point.
@@ -596,7 +577,7 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 				module:  newmodule,
 			},
 			mutator:   mi,
-			pauseFunc: pause,
+			pauseFunc: p,
 		}
 		if mi.transitionPropagateMutator != nil {
 			mi.transitionPropagateMutator(mctx)
@@ -1156,6 +1137,10 @@ func (c *Context) SetPartialAnalysisTargets(targets string) {
 			c.partialAnalysisTargets = append(c.partialAnalysisTargets, cleanItem)
 		}
 	}
+}
+
+func (c *Context) SetSupportAnalysisTargets(targets []string) {
+	c.supportAnalysisTargets = targets
 }
 
 func (c *Context) GetPartialAnalysisTargets() []string {
@@ -2482,6 +2467,16 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			if (!far || transitionMutator.neverFar) && len(module.transitionInfos) > transitionMutator.index {
 				srcTransitionInfo = module.transitionInfos[transitionMutator.index]
 			}
+			if (!far || transitionMutator.neverFar) && srcTransitionInfo == nil && module.createdOnDemand {
+				variation := module.requestedOnDemandVariant.get(transitionMutator.name)
+				if variation != "" {
+					var err error
+					srcTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(variation)
+					if err != nil {
+						panic(err)
+					}
+				}
+			}
 			ctx := outgoingTransitionContextPool.Get()
 			*ctx = outgoingTransitionContextImpl{
 				transitionContextImpl{context: c, source: module, dep: nil,
@@ -2564,7 +2559,8 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 						found = true
 					}
 				}
-				if !found {
+				// TODO(b/514724595): address this workaround for override mutator.
+				if !found /*&& transitionMutator.name != "override"*/ {
 					onDemandMatchingVariant.createdOnDemandIncompatible = true
 					return variant, moduleOutgoingTransitionInfos, nil
 				}
@@ -2590,11 +2586,19 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	// Create a new map instead, and then deep compare the maps.
 	var newVariant variationMap
 	if !far {
-		newVariant = module.variant.variations.clone()
+		if module.createdOnDemand {
+			newVariant = module.requestedOnDemandVariant.clone()
+		} else {
+			newVariant = module.variant.variations.clone()
+		}
 	} else {
+		variations := module.variant.variations
+		if module.createdOnDemand {
+			variations = module.requestedOnDemandVariant
+		}
 		for _, transitionMutator := range c.transitionMutators {
 			if transitionMutator.neverFar {
-				newVariant.set(transitionMutator.name, module.variant.variations.get(transitionMutator.name))
+				newVariant.set(transitionMutator.name, variations.get(transitionMutator.name))
 			}
 		}
 	}
@@ -2633,7 +2637,14 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	var foundDep *moduleInfo
 	bestDivergence := math.MaxInt
 	for _, m := range possibleDeps.modules {
-		if match, divergence := check(m.variant.variations); match && divergence < bestDivergence {
+		if m == module {
+			continue
+		}
+		variations := m.variant.variations
+		if m.createdOnDemand {
+			variations = m.requestedOnDemandVariant
+		}
+		if match, divergence := check(variations); match && divergence < bestDivergence {
 			foundDep = m
 			bestDivergence = divergence
 			if !far {
@@ -3094,16 +3105,17 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	// potentially causing deadlocks.
 
 	for module := range moduleIter {
+		if module.group.passive {
+			panic(fmt.Errorf("trying to schedule passive module: %s", module))
+		}
 		waitingCount := order.waitCount(module)
 		module.waitingCount.Store(int32(waitingCount))
-		if !module.group.passive {
-			if waitingCount == 0 {
-				queue = append(queue, module)
-				queuedModules++
-			}
-			toVisit++
-			hung[module] = true
+		if waitingCount == 0 {
+			queue = append(queue, module)
+			queuedModules++
 		}
+		toVisit++
+		hung[module] = true
 	}
 	queue = slices.Grow(queue, toVisit-len(queue))
 
@@ -3217,7 +3229,6 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 				pauseMap[until] = append(pauseMap[until], response.pause)
 				pausedWorkers++
 				activeModules--
-
 				// If a dependency is created on demand, add it to the queue for processing.
 				// The main coordinator goroutine will be responsible for deduping on demand variant
 				// requested from multiple rdeps.
@@ -3226,41 +3237,6 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 					toVisit++
 					hung[response.pause.until] = true
 					queuedModules++
-				} else if until.group.passive {
-					if _, ok := order.(bottomUpVisitorImpl); !ok {
-						panic(fmt.Errorf("module activation can only happen in bottom-up mutator: %v", order))
-					}
-					// When an active module adds a passive one as dependency, the active one
-					// will be paused as usual. Here we walk the transitive dependencies of
-					// the passive module and change all of them to active, so they can be found
-					// and scheduled by the main loop. This is safe to do because this go routine
-					// is the only place where we can activate a passive module inside the parallelVisit.
-					modulesToActivate := make(map[*moduleInfo]bool)
-					visitDeps(until,
-						func(dep depInfo, parent *moduleInfo) bool {
-							if dep.module.group.passive {
-								modulesToActivate[dep.module] = true
-								return true // Continue traversal
-							}
-							// Stop if we hit an already active module, the idea is that an active module
-							// should already have its transitive dependencies set to active.
-							return false
-						})
-					modulesToActivate[until] = true
-
-					for module := range modulesToActivate {
-						module.group.passive = false
-						module.newlyActivated = true
-						toVisit++ // Now expected to be visited
-						hung[response.pause.until] = true
-
-						// Add to queue if its dependencies were already met while it was passive.
-						if module.waitingCount.Load() == 0 && !inQueue[module] {
-							queue = append(queue, module)
-							queuedModules++
-							inQueue[module] = true
-						}
-					}
 				}
 			}
 		}
@@ -3452,13 +3428,13 @@ func cycleError(cycle []*moduleInfo) (errs []error) {
 func (c *Context) updateDependencies() (errs []error) {
 	c.cachedDepsModified = true
 
-	for module := range c.iterateAllVariants(true) {
+	for module := range c.iterateAllVariants() {
 		// Reset the forward and reverse deps without reducing their capacity to avoid reallocation.
 		module.reverseDeps = module.reverseDeps[:0]
 		module.forwardDeps = module.forwardDeps[:0]
 	}
 
-	for module := range c.iterateAllVariants(true) {
+	for module := range c.iterateAllVariants() {
 		// Add an implicit dependency ordering on all earlier modules in the same module group
 		selfIndex := slices.Index(module.group.modules, module)
 		module.forwardDeps = slices.Grow(module.forwardDeps, selfIndex+len(module.directDeps))
@@ -3494,7 +3470,7 @@ type WeightedOutputsModuleInfo struct {
 
 func (c *Context) GetWeightedOutputsFromPredicate(predicate func(*WeightedOutputsModuleInfo) (bool, int)) map[string]int {
 	outputToWeight := make(map[string]int)
-	for m := range c.iterateAllVariants(true) {
+	for m := range c.iterateAllVariants() {
 		info := WeightedOutputsModuleInfo{
 			Type:      m.typeName,
 			DepsCount: len(m.directDeps),
@@ -3698,10 +3674,14 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				for _, t := range c.partialAnalysisTargets {
 					targetMap[t] = false
 				}
+				supportMap := make(map[string]bool)
+				for _, s := range c.supportAnalysisTargets {
+					supportMap[s] = true
+				}
 				for _, sinfo := range c.singletonInfo {
 					if sinfo.supportsPartial {
 						for _, t := range sinfo.toolDeps {
-							targetMap[t] = false
+							supportMap[t] = true
 						}
 					}
 				}
@@ -3710,7 +3690,7 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 				for _, m := range c.moduleGroups {
 					// Use the module name from blueprint file to identify all the decorated
 					// modules such as "prebuilt_" and "_sysprop_library".
-					baseName := m.modules[0].logicModule.BaseModuleName()
+					baseName := m.coreModuleInfo.logicModule.BaseModuleName()
 					if alreadyFound, isTarget := targetMap[baseName]; isTarget {
 						m.passive = false
 						requested = append(requested, m.modules...)
@@ -3718,6 +3698,10 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 							targetMap[baseName] = true
 							foundCount++
 						}
+						// TODO(b/514722897): remove this workaround for prebuilt modules.
+					} else if supportMap[m.name] || strings.HasPrefix(m.name, "prebuilt_") {
+						m.passive = false
+						requested = append(requested, m.modules...)
 					} else {
 						m.passive = true
 					}
@@ -3732,8 +3716,12 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 					}
 					errs = append(errs, fmt.Errorf("the requested targets are not found: %v", notFound))
 				}
+				if len(errs) > 0 {
+					break
+				}
 
 				// Mark all the requested modules and their transitive closure as active.
+				// TODO(b/515147811): improve the performance here.
 				for _, m := range requested {
 					visitDeps(m, func(dep depInfo, parent *moduleInfo) bool {
 						group := dep.module.group
@@ -3743,11 +3731,12 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 						return true
 					})
 				}
-				if len(errs) > 0 {
-					break
+				for _, m := range c.moduleGroups {
+					if m.passive {
+						m.modules = nil
+					}
 				}
 			}
-
 			name := mutatorGroup[0].name
 			if len(mutatorGroup) > 1 {
 				name += "_plus_" + strconv.Itoa(len(mutatorGroup)-1)
@@ -4018,7 +4007,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(false), direction.orderer(), parallelVisitLimit, visit)
+	visitErrs := parallelVisit(c.iterateAllVariants(), direction.orderer(), parallelVisitLimit, visit)
 
 	if len(visitErrs) > 0 {
 		return nil, visitErrs
@@ -4127,17 +4116,6 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	insertIntoModuleGroup := func(module *moduleInfo) {
 		if !module.createdOnDemand {
 			return
-		}
-		if module.group.passive {
-			// Module shouldn't have been split for passive module
-			if len(module.group.modules) != 1 {
-				panic(fmt.Errorf("passive module group has more than one module: %s %d", module.group.name, len(module.group.modules)))
-			}
-			if len(module.group.modules[0].variant.variations.variations) == 0 {
-				module.group.modules = []*moduleInfo{module}
-				return
-			}
-			panic(fmt.Errorf("passive module has non-default variant: %s %v", module, module.group.modules[0].variant.variations.variations))
 		}
 		isInterVariantDep := false
 		// Check reverseDeps to see if inter-variant rdep exists.
@@ -4250,7 +4228,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(true), bottomUpVisitor, parallelVisitLimit,
+	visitErrs := parallelVisit(c.iterateAllVariants(), bottomUpVisitor, parallelVisitLimit,
 		func(module *moduleInfo, pause pauseFunc) bool {
 			module.cachedUniqueName = c.nameInterface.UniqueName(newNamespaceContext(module), module.group.name)
 			sanitizedName := toNinjaName(module.cachedUniqueName)
@@ -4915,9 +4893,6 @@ func (c *Context) visitAllModuleVariants(module *moduleInfo,
 
 func (c *Context) visitAllModuleInfos(visit func(*moduleInfo)) {
 	for _, moduleGroup := range c.sortedModuleGroups() {
-		if moduleGroup.passive {
-			continue
-		}
 		for _, module := range moduleGroup.modules {
 			visit(module)
 		}
@@ -5512,7 +5487,7 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 		return []error{ErrBuildActionsNotReady}
 	}
 
-	errors := parallelVisitSimple(c.iterateAllVariants(true), 1000, func(m *moduleInfo, _ int) []error {
+	errors := parallelVisitSimple(c.iterateAllVariants(), 1000, func(m *moduleInfo, _ int) []error {
 		var errors []error
 		for i, provider := range m.providers {
 			if provider != nil {
@@ -5843,7 +5818,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 
 	var modules []*moduleInfo
 
-	for module := range c.iterateAllVariants(true) {
+	for module := range c.iterateAllVariants() {
 		modules = append(modules, module)
 	}
 
@@ -6712,7 +6687,7 @@ func (c *Context) RecordSandboxMetrics(config any) {
 		metrics.updateSandboxMetrics(name, def.Source, def.SandboxDisabled)
 	}
 
-	for module := range c.iterateAllVariants(true) {
+	for module := range c.iterateAllVariants() {
 		for _, r := range module.actionDefs.rules {
 			name := r.fullName(nil)
 			metrics.updateSandboxMetrics(name, r.def_.Source, r.def_.SandboxDisabled)
