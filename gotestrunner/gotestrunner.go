@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 )
 
@@ -73,6 +74,25 @@ func main() {
 		}
 	}
 
+	prebuiltOs := prebuiltOS()
+	prebuiltPath := fmt.Sprintf("/src/prebuilts/build-tools/path/%[1]s:/src/prebuilts/build-tools/%[1]s/bin", prebuiltOs)
+	env := os.Environ()
+	for i, e := range env {
+		if pathVal, found := strings.CutPrefix(e, "PATH="); found {
+			// Prepend the sandboxed prebuilt tools path to the original host PATH.
+			// This ensures that:
+			// 1. Inside the sandbox: The mounted prebuilt tools are resolved first.
+			// 2. Outside the sandbox (non-sandboxed builds): The sandboxed path prefix (/src/...)
+			//    fails to resolve, but execution falls back gracefully to the original host PATH.
+			env[i] = "PATH=" + prebuiltPath + ":" + pathVal
+			cmd.Env = env
+			break
+		}
+	}
+	if cmd.Env == nil {
+		cmd.Env = append(env, "PATH="+prebuiltPath)
+	}
+
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -109,4 +129,22 @@ func main() {
 	}
 
 	os.Exit(0)
+}
+
+func prebuiltOS() string {
+	switch runtime.GOOS {
+	case "linux":
+		switch runtime.GOARCH {
+		case "amd64":
+			return "linux-x86"
+		case "arm64":
+			return "linux-arm64"
+		default:
+			panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
+		}
+	case "darwin":
+		return "darwin-x86"
+	default:
+		panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
+	}
 }

@@ -40,24 +40,7 @@ var (
 	goToolchainTarget = "go_toolchain"
 
 	_ = pctx.VariableFunc("toybox", func(ctx blueprint.VariableFuncContext, config interface{}) (string, error) {
-		prebuiltOs := func() string {
-			switch runtime.GOOS {
-			case "linux":
-				switch runtime.GOARCH {
-				case "amd64":
-					return "linux-x86"
-				case "arm64":
-					return "linux-arm64"
-				default:
-					panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
-				}
-			case "darwin":
-				return "darwin-x86"
-			default:
-				panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
-			}
-		}()
-		return filepath.Join("prebuilts/build-tools", prebuiltOs, "bin/toybox"), nil
+		return filepath.Join("prebuilts/build-tools", prebuiltOS(), "bin/toybox"), nil
 	})
 
 	parallelCompile = pctx.StaticVariable("parallelCompile", func() string {
@@ -808,7 +791,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		Rule:        test,
 		Outputs:     []string{testPassed},
 		Inputs:      []string{testFile},
-		Implicits:   testDataPaths,
+		Implicits:   append(testDataPaths, prebuiltBuildTools(ctx)...),
 		Validations: testDeps,
 		Args: map[string]string{
 			"pkg":       pkgPath,
@@ -976,6 +959,31 @@ func moduleGenSrcDir(ctx blueprint.ModuleContext) string {
 	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "gen")
 }
 
+// prebuiltBuildTools stages host tools as implicit dependencies for Go unit tests.
+// While tests invoking simple utilities could use internal Go helper processes, integration suites
+// (e.g., proptools shell escaping tests) explicitly run external subshells (/bin/sh) with custom
+// commands to validate string parsing. Staging these prebuilts ensures execution hermeticity
+// inside minimal nsjail containers lacking base POSIX utilities.
+func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
+	var tools []string
+	os := prebuiltOS()
+	for _, pattern := range []string{
+		"prebuilts/build-tools/path/" + os + "/*",
+		"prebuilts/build-tools/" + os + "/bin/*",
+	} {
+		paths, err := ctx.GlobWithDeps(pattern, nil)
+		if err != nil {
+			panic(err)
+		}
+		for _, p := range paths {
+			if !strings.HasSuffix(p, "/") {
+				tools = append(tools, p)
+			}
+		}
+	}
+	return tools
+}
+
 func goToolchainPhony() string {
 	return goToolchainTarget
 }
@@ -1016,4 +1024,22 @@ func emitGoToolchainPhony(ctx blueprint.SingletonContext) {
 		Outputs: []string{goToolchainTarget},
 		Inputs:  inputs,
 	})
+}
+
+func prebuiltOS() string {
+	switch runtime.GOOS {
+	case "linux":
+		switch runtime.GOARCH {
+		case "amd64":
+			return "linux-x86"
+		case "arm64":
+			return "linux-arm64"
+		default:
+			panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
+		}
+	case "darwin":
+		return "darwin-x86"
+	default:
+		panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
+	}
 }
