@@ -24,6 +24,7 @@ import (
 	"github.com/google/blueprint"
 	"github.com/google/blueprint/depset"
 	"github.com/google/blueprint/pathtools"
+	"github.com/google/blueprint/prebuiltos"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -40,7 +41,7 @@ var (
 	goToolchainTarget = "go_toolchain"
 
 	_ = pctx.VariableFunc("toybox", func(ctx blueprint.VariableFuncContext, config interface{}) (string, error) {
-		return filepath.Join("prebuilts/build-tools", prebuiltOS(), "bin/toybox"), nil
+		return filepath.Join("prebuilts/build-tools", prebuiltos.PrebuiltOS(), "bin/toybox"), nil
 	})
 
 	parallelCompile = pctx.StaticVariable("parallelCompile", func() string {
@@ -966,7 +967,7 @@ func moduleGenSrcDir(ctx blueprint.ModuleContext) string {
 // inside minimal nsjail containers lacking base POSIX utilities.
 func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
 	var tools []string
-	os := prebuiltOS()
+	os := prebuiltos.PrebuiltOS()
 	for _, pattern := range []string{
 		"prebuilts/build-tools/path/" + os + "/*",
 		"prebuilts/build-tools/" + os + "/bin/*",
@@ -1024,22 +1025,4 @@ func emitGoToolchainPhony(ctx blueprint.SingletonContext) {
 		Outputs: []string{goToolchainTarget},
 		Inputs:  inputs,
 	})
-}
-
-func prebuiltOS() string {
-	switch runtime.GOOS {
-	case "linux":
-		switch runtime.GOARCH {
-		case "amd64":
-			return "linux-x86"
-		case "arm64":
-			return "linux-arm64"
-		default:
-			panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
-		}
-	case "darwin":
-		return "darwin-x86"
-	default:
-		panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
-	}
 }

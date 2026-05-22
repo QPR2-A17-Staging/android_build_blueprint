@@ -27,6 +27,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"github.com/google/blueprint/prebuiltos"
 )
 
 var (
@@ -74,7 +76,7 @@ func main() {
 		}
 	}
 
-	prebuiltOs := prebuiltOS()
+	prebuiltOs := prebuiltos.PrebuiltOS()
 	prebuiltPath := fmt.Sprintf("/src/prebuilts/build-tools/path/%[1]s:/src/prebuilts/build-tools/%[1]s/bin", prebuiltOs)
 	env := os.Environ()
 	for i, e := range env {
@@ -129,22 +131,4 @@ func main() {
 	}
 
 	os.Exit(0)
-}
-
-func prebuiltOS() string {
-	switch runtime.GOOS {
-	case "linux":
-		switch runtime.GOARCH {
-		case "amd64":
-			return "linux-x86"
-		case "arm64":
-			return "linux-arm64"
-		default:
-			panic(fmt.Errorf("Unknown GOARCH %s", runtime.GOARCH))
-		}
-	case "darwin":
-		return "darwin-x86"
-	default:
-		panic(fmt.Errorf("Unknown GOOS %s", runtime.GOOS))
-	}
 }
