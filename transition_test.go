@@ -570,6 +570,49 @@ func TestOnDemandVariant_MatchesAny(t *testing.T) {
 	}
 }
 
+func TestOnDemandVariant_PreserveTransitionInfo_Chained(t *testing.T) {
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "A",
+			split: ["a"],
+			outgoing_payload: "payload_A",
+			post_transition_deps: ["B"],
+		}
+
+		transition_module {
+			name: "B",
+			split_any: true,
+			incoming: "variant_B",
+			outgoing_payload: "payload_B",
+			post_transition_deps: ["C"],
+		}
+
+		transition_module {
+			name: "C",
+			split_any: true,
+			incoming: "variant_C",
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	cGroup := ctx.moduleGroupFromName("C", nil)
+	found := false
+	for _, m := range cGroup.modules {
+		if m.variant.variations.get("transition") == "variant_C" {
+			found = true
+			if m.logicModule.(*transitionModule).properties.Mutated != "variant_C" {
+				t.Errorf("expected mutated property to be \"variant_C\", got %q", m.logicModule.(*transitionModule).properties.Mutated)
+			}
+			if m.logicModule.(*transitionModule).properties.Mutated_payload != "payload_B" {
+				t.Errorf("expected mutated_payload to be \"payload_B\", got %q", m.logicModule.(*transitionModule).properties.Mutated_payload)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected variant \"variant_C\" to be created for module \"C\"")
+	}
+}
+
 func TestIsAddingDependency(t *testing.T) {
 	ctx, errs := testTransition(`
 		transition_module {
@@ -1064,6 +1107,7 @@ func (transitionTestMutator) TransitionInfoFromVariation(s string) (TransitionIn
 type testTransitionInfo struct {
 	variation  string
 	matchesAny bool
+	payload    string
 }
 
 func (t testTransitionInfo) Variation() string {
@@ -1105,6 +1149,9 @@ func (transitionTestMutator) OutgoingTransition(ctx OutgoingTransitionContext, s
 	if outgoing := ctx.Module().(*transitionModule).properties.Outgoing; outgoing != nil {
 		return testTransitionInfo{variation: *outgoing}
 	}
+	if payload := ctx.Module().(*transitionModule).properties.Outgoing_payload; payload != nil {
+		return testTransitionInfo{variation: sourceVariation.Variation(), payload: *payload}
+	}
 	return sourceVariation
 }
 
@@ -1114,11 +1161,11 @@ func (transitionTestMutator) IncomingTransition(ctx IncomingTransitionContext, i
 	}
 	if ctx.IsAddingDependency() {
 		if incoming := ctx.Module().(*transitionModule).properties.Post_transition_incoming; incoming != nil {
-			return testTransitionInfo{variation: *incoming}
+			return testTransitionInfo{variation: *incoming, payload: incomingVariation.(testTransitionInfo).payload}
 		}
 	}
 	if incoming := ctx.Module().(*transitionModule).properties.Incoming; incoming != nil {
-		return testTransitionInfo{variation: *incoming}
+		return testTransitionInfo{variation: *incoming, payload: incomingVariation.(testTransitionInfo).payload}
 	}
 	return incomingVariation
 }
@@ -1126,6 +1173,9 @@ func (transitionTestMutator) IncomingTransition(ctx IncomingTransitionContext, i
 func (transitionTestMutator) Mutate(ctx BottomUpMutatorContext, variation TransitionInfo) {
 	if variation != nil {
 		ctx.Module().(*transitionModule).properties.Mutated = variation.Variation()
+		if payload := variation.(testTransitionInfo).payload; payload != "" {
+			ctx.Module().(*transitionModule).properties.Mutated_payload = payload
+		}
 	}
 }
 
@@ -1142,12 +1192,14 @@ type transitionModule struct {
 		Split_on_demand                        []string
 		Split_any                              bool
 		Outgoing                               *string
+		Outgoing_payload                       *string
 		Incoming                               *string
 		Post_transition_incoming               *string
 		Outgoing_transition_error              *string
 		Incoming_transition_error              *string
 
-		Mutated string `blueprint:"mutated"`
+		Mutated         string `blueprint:"mutated"`
+		Mutated_payload string `blueprint:"mutated"`
 	}
 }
 
