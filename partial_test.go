@@ -300,6 +300,10 @@ func (p partialTransitionInfo) Variation() string {
 	return p.varName
 }
 
+func (p partialTransitionInfo) MatchesAny() bool {
+	return false
+}
+
 // partialTransitionMutator is a TransitionMutator that supports SplitOnDemand,
 // used to test on-demand variant creation logic.
 type partialTransitionMutator struct {

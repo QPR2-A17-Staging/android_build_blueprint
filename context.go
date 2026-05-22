@@ -2555,12 +2555,12 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 				onDemandFromMutatorIndex = transitionMutator.mutatorIndex + 1
 				found := false
 				for _, split := range onDemandMatchingVariant.createdOnDemandSupportedSplits {
-					if split.Variation() == variation {
+					if split.Variation() == variation || split.MatchesAny() {
 						found = true
+						break
 					}
 				}
-				// TODO(b/514724595): address this workaround for override mutator.
-				if !found /*&& transitionMutator.name != "override"*/ {
+				if !found {
 					onDemandMatchingVariant.createdOnDemandIncompatible = true
 					return variant, moduleOutgoingTransitionInfos, nil
 				}

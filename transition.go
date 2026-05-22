@@ -201,6 +201,10 @@ type TransitionInfo interface {
 	// as their configuration.  It must return a unique value for each valid TransitionInfo in order to avoid
 	// conflicts, and all identical TransitionInfos must return the same value.
 	Variation() string
+
+	// MatchesAny returns true if this TransitionInfo should match any variation name during
+	// on-demand variant creation.
+	MatchesAny() bool
 }
 
 type TransitionInfos []TransitionInfo
