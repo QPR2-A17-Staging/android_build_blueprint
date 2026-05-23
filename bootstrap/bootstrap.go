@@ -63,7 +63,7 @@ var (
 	compile = pctx.StaticRule("compile",
 		blueprint.RuleParams{
 			Command: "GOROOT='$goRoot' $compileCmd $parallelCompile -o $out.tmp " +
-				"$debugFlags -p $pkgPath -complete $incFlags $embedFlags -pack $in && " +
+				"$debugFlags -p $pkgPath -trimpath $$(${toybox} pwd) -complete $incFlags $embedFlags -pack $in && " +
 				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
 			CommandDeps: []string{"$compileCmd", "${toybox}"},
 			Description: "compile $out",
