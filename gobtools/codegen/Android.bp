@@ -18,6 +18,13 @@ blueprint_go_binary {
         "uniquelist.go",
         "util.go",
     ],
+    testData: [
+        // The code generator (`gob_gen`) parses imported package source files to resolve type
+        // definitions during the `TestGenerate` validation run. We recursively mount all Go
+        // files in the blueprint repository to make these internal definitions accessible
+        // inside the sandboxed container.
+        "../../**/*.go",
+    ],
     testSrcs: [
         "gob_gen_test.go",
     ],
