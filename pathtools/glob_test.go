@@ -710,9 +710,40 @@ func TestMockGlobDontFollowDanglingSymlinks(t *testing.T) {
 	}
 }
 
+// setupDanglingTempDir instantiates a dynamic dangling symlink structure inside a temporary
+// directory at runtime.
+//
+// Rationale: Due to b/469500408, Siso's dangling symlink behavior is different from Ninja; Siso
+// explicitly does not support dangling symlinks for checked-in source files. To prevent Siso build
+// and scheduling failures, we avoid tracking static dangling symlinks in version control and instead
+// dynamically construct them in a temporary directory at runtime.
+func setupDanglingTempDir(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "testdata", "dangling")
+
+	must := func(err error) {
+		if err != nil {
+			t.Fatalf("failed to setup dangling symlinks: %v", err)
+		}
+	}
+
+	must(os.MkdirAll(filepath.Join(dir, "a", "a"), 0755))
+	must(os.WriteFile(filepath.Join(dir, "a", "a", "a"), nil, 0644))
+	must(os.WriteFile(filepath.Join(dir, "f"), nil, 0644))
+	must(os.Symlink("a", filepath.Join(dir, "b")))
+	must(os.Symlink(filepath.Join("a", "a"), filepath.Join(dir, "c")))
+	must(os.Symlink("c", filepath.Join(dir, "d")))
+	must(os.Symlink(filepath.Join("a", "a", "a"), filepath.Join(dir, "e")))
+	must(os.Symlink("../../f", filepath.Join(dir, "a", "a", "f")))
+	must(os.Symlink("missing", filepath.Join(dir, "dangling")))
+	return tmp
+}
+
 func TestGlobDontFollowDanglingSymlinks(t *testing.T) {
-	os.Chdir("testdata/dangling")
-	defer os.Chdir("../..")
+	tmp := setupDanglingTempDir(t)
+	os.Chdir(filepath.Join(tmp, "testdata", "dangling"))
+	defer os.Chdir(pwd)
 
 	for _, testCase := range globDontFollowDanglingSymlinkTestCases {
 		t.Run(testCase.pattern, func(t *testing.T) {
@@ -762,8 +793,9 @@ func TestMockGlobFollowDanglingSymlinks(t *testing.T) {
 }
 
 func TestGlobFollowDanglingSymlinks(t *testing.T) {
-	os.Chdir("testdata/dangling")
-	defer os.Chdir("../..")
+	tmp := setupDanglingTempDir(t)
+	os.Chdir(filepath.Join(tmp, "testdata", "dangling"))
+	defer os.Chdir(pwd)
 
 	for _, testCase := range globFollowDanglingSymlinkTestCases {
 		t.Run(testCase.pattern, func(t *testing.T) {

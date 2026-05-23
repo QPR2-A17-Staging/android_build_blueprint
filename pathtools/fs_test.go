@@ -108,8 +108,24 @@ func TestMockFs_followSymlinks(t *testing.T) {
 
 func runTestFs(t *testing.T, f func(t *testing.T, fs FileSystem, dir string)) {
 	mock := symlinkMockFs()
-	wd, _ := os.Getwd()
-	absTestDataDir := filepath.Join(wd, testdataDir)
+	tmp := setupDanglingTempDir(t)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	// Override active execution root to writable temp layout so relative source strings resolve natively
+	err = os.Chdir(tmp)
+	if err != nil {
+		t.Fatalf("failed to change directory to temp layout: %v", err)
+	}
+	defer func() {
+		err := os.Chdir(wd)
+		if err != nil {
+			t.Fatalf("failed to restore working directory: %v", err)
+		}
+	}()
+
+	absTestDataDir := filepath.Join(tmp, testdataDir)
 
 	run := func(t *testing.T, fs FileSystem) {
 		t.Run("relpath", func(t *testing.T) {
@@ -125,8 +141,16 @@ func runTestFs(t *testing.T, f func(t *testing.T, fs FileSystem, dir string)) {
 	})
 
 	t.Run("os", func(t *testing.T) {
-		os.Chdir(absTestDataDir)
-		defer os.Chdir(wd)
+		err := os.Chdir(absTestDataDir)
+		if err != nil {
+			t.Fatalf("failed to change directory: %v", err)
+		}
+		defer func() {
+			err := os.Chdir(tmp)
+			if err != nil {
+				t.Fatalf("failed to restore directory: %v", err)
+			}
+		}()
 		run(t, OsFs)
 	})
 
@@ -135,9 +159,17 @@ func runTestFs(t *testing.T, f func(t *testing.T, fs FileSystem, dir string)) {
 	})
 
 	t.Run("os absolute srcDir", func(t *testing.T) {
-		os.Chdir("/")
-		defer os.Chdir(wd)
-		run(t, NewOsFs(filepath.Join(wd, testdataDir)))
+		err := os.Chdir("/")
+		if err != nil {
+			t.Fatalf("failed to change directory: %v", err)
+		}
+		defer func() {
+			err := os.Chdir(tmp)
+			if err != nil {
+				t.Fatalf("failed to restore directory: %v", err)
+			}
+		}()
+		run(t, NewOsFs(absTestDataDir))
 	})
 
 }
