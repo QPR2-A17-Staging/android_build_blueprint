@@ -66,8 +66,6 @@ import (
 
 var (
 	goToolDir = filepath.Join(runtime.GOROOT(), "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH)
-	goVersion = findGoVersion()
-	isGo18    = strings.Contains(goVersion, "go1.8")
 	relGoRoot = runtime.GOROOT()
 )
 
@@ -87,8 +85,11 @@ func init() {
 	}
 }
 
+// findGoVersion resolves the Go compiler version. This relies on the existence of the Go
+// prebuilt toolchain, so it must only be called inside Main() where the toolchain is mounted
+// and present. Do not call it inside libraries or tests to prevent sandboxing panics.
 func findGoVersion() string {
-	if version, err := ioutil.ReadFile(filepath.Join(runtime.GOROOT(), "VERSION")); err == nil {
+	if version, err := os.ReadFile(filepath.Join(runtime.GOROOT(), "VERSION")); err == nil {
 		return string(version)
 	}
 
@@ -101,10 +102,12 @@ func findGoVersion() string {
 }
 
 type Config struct {
-	Race    bool
-	Verbose bool
-
+	Race     bool
+	Verbose  bool
 	TrimPath string
+
+	// GoVersion holds the compiler version, injected at startup.
+	GoVersion string
 
 	TraceFunc func(name string) func()
 
@@ -482,7 +485,7 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	shaFile := p.output + ".hash"
 
 	hash := sha1.New()
-	fmt.Fprintln(hash, runtime.GOOS, runtime.GOARCH, goVersion)
+	fmt.Fprintln(hash, runtime.GOOS, runtime.GOARCH, config.GoVersion)
 
 	cmd := exec.Command(filepath.Join(goToolDir, "compile"),
 		"-N", "-l", // Disable optimization and inlining so that debugging works better
@@ -492,7 +495,7 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	cmd.Env = []string{
 		"GOROOT=" + relGoRoot,
 	}
-	if !isGo18 && !config.Race {
+	if !config.Race {
 		cmd.Args = append(cmd.Args, "-c", fmt.Sprintf("%d", runtime.NumCPU()))
 	}
 	if config.Race {
@@ -727,6 +730,7 @@ func Main() {
 	flags.StringVar(&config.TrimPath, "trimpath", "", "remove prefix from recorded source file paths")
 	flags.Var(&pkgMap, "pkg-path", "Mapping of package prefixes to file paths")
 	err := flags.Parse(os.Args[1:])
+	config.GoVersion = findGoVersion()
 
 	if err == flag.ErrHelp || flags.NArg() != 1 || output == "" {
 		fmt.Fprintln(os.Stderr, "Usage:", os.Args[0], "-o out/binary <main-package>")

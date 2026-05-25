@@ -23,10 +23,12 @@ import (
 	"testing"
 )
 
+const mockGoVersion = "go1.22"
+
 func TestSimplePackagePathMap(t *testing.T) {
 	t.Parallel()
 
-	pkgMap := pkgPathMappingVar{&Config{}}
+	pkgMap := pkgPathMappingVar{&Config{GoVersion: mockGoVersion}}
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	flags.Var(&pkgMap, "m", "")
 	err := flags.Parse([]string{
@@ -71,7 +73,7 @@ func TestSimplePackagePathMap(t *testing.T) {
 func TestBadPackagePathMap(t *testing.T) {
 	t.Parallel()
 
-	pkgMap := pkgPathMappingVar{&Config{}}
+	pkgMap := pkgPathMappingVar{&Config{GoVersion: mockGoVersion}}
 	if _, _, err := pkgMap.Path("testing"); err == nil {
 		t.Error("Expected error if no maps are specified")
 	}
@@ -407,7 +409,7 @@ func setupDir(t T, test func(config *Config, dir string, loadPkg loadPkgFunc)) {
 	writeFile("a/b.go", go_a_b)
 	writeFile("b/a.go", go_b_a)
 
-	config := &Config{}
+	config := &Config{GoVersion: mockGoVersion}
 	config.Map("android/soong", dir)
 
 	loadPkg := func() *GoPackage {
