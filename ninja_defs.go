@@ -48,6 +48,13 @@ func (d Deps) String() string {
 	}
 }
 
+type RemotePlatform int
+
+const (
+	RemotePlatformDefault RemotePlatform = iota
+	RemotePlatformJava16
+)
+
 // A PoolParams object contains the set of parameters that make up a Ninja pool
 // definition.
 type PoolParams struct {
@@ -59,18 +66,21 @@ type PoolParams struct {
 // definition.
 type RuleParams struct {
 	// These fields correspond to a Ninja variable of the same name.
-	Command2        Command // The command that Ninja will run for the rule.
-	Command         string  // The command that Ninja will run for the rule.
-	Depfile         string  // The dependency file name.
-	Deps            Deps    // The format of the dependency file.
-	Description     string  // The description that Ninja will print for the rule.
-	Generator       bool    // Whether the rule generates the Ninja manifest file.
-	Pool            Pool    // The Ninja pool to which the rule belongs.
-	Restat          bool    // Whether Ninja should re-stat the rule's outputs.
-	Rspfile         string  // The response file.
-	RspfileContent  string  // The response file content.
-	SandboxDisabled bool    // Whether to disable sandboxing for this rule
-	Source          string  // A string identify the source of this rule, used to dedup rules in the reporting of certain metrics
+	Command2        Command        // The command that Ninja will run for the rule.
+	Command         string         // The command that Ninja will run for the rule.
+	Depfile         string         // The dependency file name.
+	Deps            Deps           // The format of the dependency file.
+	Description     string         // The description that Ninja will print for the rule.
+	Generator       bool           // Whether the rule generates the Ninja manifest file.
+	Pool            Pool           // The Ninja pool to which the rule belongs.
+	Restat          bool           // Whether Ninja should re-stat the rule's outputs.
+	Rspfile         string         // The response file.
+	RspfileContent  string         // The response file content.
+	SandboxDisabled bool           // Whether to disable sandboxing for this rule
+	Source          string         // A string identify the source of this rule, used to dedup rules in the reporting of certain metrics
+	Remote          bool           // Whether the rule is remote-executable.
+	RemotePlatform  RemotePlatform // The "platform" to run the action in, which determines the type of build machine.
+	RemoteTimeout   int            // The timeout in minutes, default 20
 
 	// These fields are used internally in Blueprint
 	CommandDeps      []string   // Command-specific implicit dependencies to prepend to builds
@@ -375,6 +385,26 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 	r.CommandOrderOnly, err = parseNinjaStrings(scope, params.CommandOrderOnly)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing CommandDeps param: %s", err)
+	}
+
+	if params.Remote {
+		r.Variables["remote_enabled"] = simpleNinjaString("true")
+		switch params.RemotePlatform {
+		case RemotePlatformDefault:
+			r.Variables["remote_platform"] = simpleNinjaString("default")
+		case RemotePlatformJava16:
+			r.Variables["remote_platform"] = simpleNinjaString("java16")
+		default:
+			return nil, fmt.Errorf("unknown remote platform: %v", params.RemotePlatform)
+		}
+		timeout := 20
+		if params.RemoteTimeout < 0 {
+			return nil, fmt.Errorf("invalid timeout %v: must be >=0", params.RemoteTimeout)
+		}
+		if params.RemoteTimeout > 0 {
+			timeout = params.RemoteTimeout
+		}
+		r.Variables["remote_timeout"] = simpleNinjaString(strconv.Itoa(timeout) + "m")
 	}
 
 	return r, nil
