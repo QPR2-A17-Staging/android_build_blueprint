@@ -1,6 +1,7 @@
 package proptools
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -354,5 +355,91 @@ func TestHashCalculationExcludePosition(t *testing.T) {
 	hash2, _ := CalculateHashReflection(instance2)
 	if hash1 != hash2 {
 		t.Fatalf("Expect hash values to be equal: %d %d", hash1, hash2)
+	}
+}
+
+func TestCanContainConfigurableCache(t *testing.T) {
+	// Clear any pre-existing cache elements for a clean, isolated test!
+	canContainConfigurableCache.Range(func(key reflect.Type, value bool) bool {
+		canContainConfigurableCache.Delete(key)
+		return true
+	})
+
+	type typeNoConfigurable struct {
+		S string
+	}
+	type typeWithConfigurable struct {
+		S Configurable[string]
+	}
+
+	// 1. Verify Cache is initially empty
+	typ1 := reflect.TypeOf(typeNoConfigurable{})
+	if _, ok := canContainConfigurableCache.Load(typ1); ok {
+		t.Fatalf("Expected type cache to be empty for %v", typ1)
+	}
+
+	// 2. Execute first walk (should trigger cache population!)
+	got1 := CanContainConfigurable(typ1)
+	if got1 {
+		t.Errorf("Expected CanContainConfigurable to return false for %v", typ1)
+	}
+
+	// 3. Verify type is now cached as false!
+	val1, ok1 := canContainConfigurableCache.Load(typ1)
+	if !ok1 {
+		t.Fatalf("Expected type %v to be catted in cache", typ1)
+	}
+	if val1 != false {
+		t.Errorf("Expected cached value to be false, got %v", val1)
+	}
+
+	// 4. Verify configurable type cache
+	typ2 := reflect.TypeOf(typeWithConfigurable{})
+	got2 := CanContainConfigurable(typ2)
+	if !got2 {
+		t.Errorf("Expected CanContainConfigurable to return true for %v", typ2)
+	}
+	val2, ok2 := canContainConfigurableCache.Load(typ2)
+	if !ok2 {
+		t.Fatalf("Expected type %v to be catted in cache", typ2)
+	}
+	if val2 != true {
+		t.Errorf("Expected cached value to be true, got %v", val2)
+	}
+}
+
+func BenchmarkContainsConfigurable(b *testing.B) {
+	type complexStruct struct {
+		Field1 string
+		Field2 int
+		Field3 bool
+		Field4 []string
+		Field5 map[string]string
+		Nested struct {
+			A []int
+			B string
+			C bool
+		}
+	}
+	data := complexStruct{
+		Field1: "foo",
+		Field2: 42,
+		Field3: true,
+		Field4: []string{"bar", "baz"},
+		Field5: map[string]string{"a": "b"},
+		Nested: struct {
+			A []int
+			B string
+			C bool
+		}{
+			A: []int{1, 2, 3},
+			B: "qux",
+			C: false,
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ContainsConfigurable(data)
 	}
 }
