@@ -27,6 +27,8 @@ import (
 	"sort"
 	"strconv"
 	"text/scanner"
+
+	"github.com/google/blueprint/syncmap"
 	"unsafe"
 
 	"github.com/google/blueprint/pool"
@@ -433,15 +435,21 @@ func compare_values(x, y reflect.Value) int {
 }
 
 func ContainsConfigurable(value interface{}) bool {
-	ptrs := make(map[uintptr]bool)
 	v := reflect.ValueOf(value)
-	if v.IsValid() {
-		return containsConfigurableInternal(v, ptrs)
+	if !v.IsValid() {
+		return false
 	}
-	return false
+	if !CanContainConfigurable(v.Type()) {
+		return false
+	}
+	ptrs := make(map[uintptr]bool)
+	return containsConfigurableInternal(v, ptrs, 0)
 }
 
-func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
+func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool, depth int) bool {
+	if depth > 1000 {
+		panic(fmt.Errorf("ContainsConfigurable: max depth exceeded, possible cycle! Type: %s", v.Type()))
+	}
 	switch v.Kind() {
 	case reflect.Struct:
 		t := v.Type()
@@ -453,7 +461,7 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
 			if HasTag(typeFields[i], "blueprint", "allow_configurable_in_provider") {
 				continue
 			}
-			if containsConfigurableInternal(v.Field(i), ptrs) {
+			if containsConfigurableInternal(v.Field(i), ptrs, depth+1) {
 				return true
 			}
 		}
@@ -462,17 +470,17 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
 		for iter.Next() {
 			key := iter.Key()
 			value := iter.Value()
-			if containsConfigurableInternal(key, ptrs) {
+			if containsConfigurableInternal(key, ptrs, depth+1) {
 				return true
 			}
-			if containsConfigurableInternal(value, ptrs) {
+			if containsConfigurableInternal(value, ptrs, depth+1) {
 				return true
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		l := v.Len()
 		for i := 0; i < l; i++ {
-			if containsConfigurableInternal(v.Index(i), ptrs) {
+			if containsConfigurableInternal(v.Index(i), ptrs, depth+1) {
 				return true
 			}
 		}
@@ -486,7 +494,7 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
 			return false
 		}
 		ptrs[addr] = true
-		if containsConfigurableInternal(v.Elem(), ptrs) {
+		if containsConfigurableInternal(v.Elem(), ptrs, depth+1) {
 			return true
 		}
 	case reflect.Interface:
@@ -495,7 +503,7 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
 		} else {
 			// The only way get the pointer out of an interface to hash it or check for cycles
 			// would be InterfaceData(), but that's deprecated and seems like it has undefined behavior.
-			if containsConfigurableInternal(v.Elem(), ptrs) {
+			if containsConfigurableInternal(v.Elem(), ptrs, depth+1) {
 				return true
 			}
 		}
@@ -503,4 +511,72 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
 		return false
 	}
 	return false
+}
+
+var canContainConfigurableCache syncmap.SyncMap[reflect.Type, bool]
+
+func CanContainConfigurable(t reflect.Type) bool {
+	val, _ := canContainConfigurableCache.LoadOrCompute(t, func() bool {
+		visited := make(map[reflect.Type]bool)
+		return computeCanContainConfigurable(t, visited)
+	})
+	return val
+}
+
+func computeCanContainConfigurable(t reflect.Type, visited map[reflect.Type]bool) bool {
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+
+	if IsConfigurable(t) {
+		return true
+	}
+
+	if isPrimitiveKind(t.Kind()) {
+		return false
+	}
+
+	switch t.Kind() {
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if computeCanContainConfigurable(t.Field(i).Type, visited) {
+				return true
+			}
+		}
+		return false
+	case reflect.Map:
+		if computeCanContainConfigurable(t.Key(), visited) || computeCanContainConfigurable(t.Elem(), visited) {
+			return true
+		}
+		return false
+	case reflect.Slice, reflect.Array:
+		if computeCanContainConfigurable(t.Elem(), visited) {
+			return true
+		}
+		return false
+	case reflect.Pointer:
+		if computeCanContainConfigurable(t.Elem(), visited) {
+			return true
+		}
+		return false
+	case reflect.Interface:
+		return true
+	}
+	return true
+}
+
+// isPrimitiveKind returns true if the kind is a basic/primitive type that can never contain a configurable.
+func isPrimitiveKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String, reflect.Chan, reflect.Func:
+		return true
+	default:
+		return false
+	}
 }
