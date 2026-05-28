@@ -391,9 +391,9 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 		r.Variables["remote_enabled"] = simpleNinjaString("true")
 		switch params.RemotePlatform {
 		case RemotePlatformDefault:
-			r.Variables["remote_platform"] = simpleNinjaString("default")
+			r.Variables["remote_platform_ref"] = simpleNinjaString("default")
 		case RemotePlatformJava16:
-			r.Variables["remote_platform"] = simpleNinjaString("java16")
+			r.Variables["remote_platform_ref"] = simpleNinjaString("java16")
 		default:
 			return nil, fmt.Errorf("unknown remote platform: %v", params.RemotePlatform)
 		}
