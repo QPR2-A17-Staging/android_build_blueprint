@@ -108,10 +108,9 @@ var (
 
 	test = pctx.StaticRule("test",
 		blueprint.RuleParams{
-			Command:         "$goTestRunnerCmd -p $pkgSrcDir -f $out -- $in -test.short",
-			CommandDeps:     []string{"$goTestRunnerCmd"},
-			Description:     "test $pkg",
-			SandboxDisabled: true,
+			Command:     "$goTestRunnerCmd -p $pkgSrcDir -f $out -- $in -test.short",
+			CommandDeps: []string{"$goTestRunnerCmd"},
+			Description: "test $pkg",
 		},
 		"pkg", "pkgSrcDir")
 
@@ -747,7 +746,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	mainFile := filepath.Join(testRoot, "test.go")
 	testArchive := filepath.Join(testRoot, "test.a")
-	testFile := filepath.Join(testRoot, "test")
+	testBinary := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
 
 	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
@@ -780,7 +779,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      link,
-		Outputs:   []string{testFile},
+		Outputs:   []string{testBinary},
 		Inputs:    []string{testArchive},
 		Implicits: append(linkFlagsDeps, goToolchainPhony()),
 		Args: map[string]string{
@@ -788,16 +787,23 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		},
 	})
 
+	testArgs := map[string]string{
+		"pkg":       pkgPath,
+		"pkgSrcDir": filepath.Dir(testFiles[0]),
+	}
+
 	ctx.Build(pctx, blueprint.BuildParams{
-		Rule:        test,
-		Outputs:     []string{testPassed},
-		Inputs:      []string{testFile},
-		Implicits:   append(testDataPaths, prebuiltBuildTools(ctx)...),
+		Rule:    test,
+		Outputs: []string{testPassed},
+		Inputs:  []string{testBinary},
+		// We mount a single test source file (testSrcFiles[0]) as an implicit input to the test action.
+		// While Go test binaries are self-contained and do not read source files at runtime, mounting at least
+		// one package file is structurally required to force Siso/nsjail to create the physical package source
+		// directory (srcDir) inside the sandbox container overlay. Without this, modules whose testData assets reside
+		// exclusively outside their package directory (e.g., ../examples/) crash on Chdir during test initialization.
+		Implicits:   append(append(testDataPaths, prebuiltBuildTools(ctx)...), testFiles[0]),
 		Validations: testDeps,
-		Args: map[string]string{
-			"pkg":       pkgPath,
-			"pkgSrcDir": filepath.Dir(testFiles[0]),
-		},
+		Args:        testArgs,
 	})
 
 	return []string{testPassed}
@@ -963,14 +969,16 @@ func moduleGenSrcDir(ctx blueprint.ModuleContext) string {
 // prebuiltBuildTools stages host tools as implicit dependencies for Go unit tests.
 // While tests invoking simple utilities could use internal Go helper processes, integration suites
 // (e.g., proptools shell escaping tests) explicitly run external subshells (/bin/sh) with custom
-// commands to validate string parsing. Staging these prebuilts ensures execution hermeticity
-// inside minimal nsjail containers lacking base POSIX utilities.
+// commands to validate string parsing. Staging these prebuilts—including their corresponding lib64/
+// shared libraries to resolve dynamic dependencies—ensures execution hermeticity inside minimal
+// nsjail containers lacking base POSIX utilities.
 func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
 	var tools []string
 	os := prebuiltos.PrebuiltOS()
 	for _, pattern := range []string{
 		"prebuilts/build-tools/path/" + os + "/*",
 		"prebuilts/build-tools/" + os + "/bin/*",
+		"prebuilts/build-tools/" + os + "/lib64/*",
 	} {
 		paths, err := ctx.GlobWithDeps(pattern, nil)
 		if err != nil {
