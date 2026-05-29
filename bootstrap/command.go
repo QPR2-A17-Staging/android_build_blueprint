@@ -112,7 +112,7 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 	ctx.EndEvent("list_modules")
 
 	ctx.RegisterFirstBottomUpMutator("bootstrap_deps", BootstrapDeps).UsesReverseDependencies()
-	ctx.RegisterSingletonType("bootstrap", newSingletonFactory(), false)
+	ctx.RegisterSingletonType("bootstrap", newSingletonFactory(), false).SupportsPartial()
 	if !goModuleTypesAreWrapped {
 		RegisterGoModuleTypes(ctx)
 	}
