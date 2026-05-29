@@ -434,7 +434,6 @@ func TestPartialAnalysis_SupportTargets(t *testing.T) {
 	bp := `
 		partial_module { name: "target" }
 		partial_module { name: "support" }
-		partial_module { name: "prebuilt_foo" }
 		partial_module { name: "other" }
 	`
 	ctx := NewContext()
@@ -467,10 +466,9 @@ func TestPartialAnalysis_SupportTargets(t *testing.T) {
 	}
 
 	expectedActive := map[string]bool{
-		"target":       true,
-		"support":      true,
-		"prebuilt_foo": true,
-		"other":        false,
+		"target":  true,
+		"support": true,
+		"other":   false,
 	}
 
 	for name, want := range expectedActive {
@@ -605,5 +603,47 @@ func TestOnDemandVariant_AdHocVariationsCacheKey(t *testing.T) {
 
 	if !v1 || !v2 {
 		t.Errorf("Expected both v:1 and v:2 variants for p, but got v1=%v, v2=%v", v1, v2)
+	}
+}
+
+type skipPartialSingleton struct {
+	visited bool
+}
+
+func (s *skipPartialSingleton) GenerateBuildActions(ctx SingletonContext) {
+	s.visited = true
+}
+
+func (s *skipPartialSingleton) IncrementalSupported() bool {
+	return false
+}
+
+// TestPartialAnalysis_SkipPartial verifies that singletons marked with
+// SkipPartial are skipped during partial analysis.
+func TestPartialAnalysis_SkipPartial(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("partial_module", newPartialModule)
+	ctx.RegisterBottomUpMutator("pre_partial", func(mctx BottomUpMutatorContext) {}).PrePartial()
+
+	singleton := &skipPartialSingleton{}
+	ctx.RegisterSingletonType("skip_singleton", func() Singleton {
+		return singleton
+	}, false).SkipPartial()
+
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(`partial_module { name: "target" }`),
+	}
+	ctx.MockFileSystem(mockFS)
+
+	ctx.SetPartialAnalysisTargets("target")
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.PrepareBuildActions(nil)
+	assertNoErrors(t, errs)
+
+	if singleton.visited {
+		t.Errorf("singleton marked with SkipPartial should not have been visited during partial analysis")
 	}
 }

@@ -912,6 +912,10 @@ type singletonInfo struct {
 	// Whether this singleton supports partial analysis.
 	supportsPartial bool
 
+	// TODO: decide which one to keep between supportsPartial and skipPartial.
+	// Whether this singleton should be skipped during partial analysis.
+	skipPartial bool
+
 	// Tool modules this singleton depends on.
 	toolDeps []string
 
@@ -933,6 +937,7 @@ type singletonInfo struct {
 
 type SingletonHandle interface {
 	SupportsPartial() SingletonHandle
+	SkipPartial() SingletonHandle
 	AddToolDeps(tools ...string) SingletonHandle
 }
 
@@ -942,6 +947,11 @@ type singletonHandle struct {
 
 func (h *singletonHandle) SupportsPartial() SingletonHandle {
 	h.info.supportsPartial = true
+	return h
+}
+
+func (h *singletonHandle) SkipPartial() SingletonHandle {
+	h.info.skipPartial = true
 	return h
 }
 
@@ -3694,7 +3704,7 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 					supportMap[s] = true
 				}
 				for _, sinfo := range c.singletonInfo {
-					if sinfo.supportsPartial {
+					if !sinfo.skipPartial {
 						for _, t := range sinfo.toolDeps {
 							supportMap[t] = true
 						}
@@ -4390,7 +4400,7 @@ func (c *Context) WriteIncrementalDebugInfo(filename string, modules []*moduleIn
 func (c *Context) generateOneSingletonBuildActions(config interface{},
 	info *singletonInfo, liveGlobals *liveTracker) ([]string, []error) {
 
-	if len(c.partialAnalysisTargets) > 0 && !info.supportsPartial {
+	if len(c.partialAnalysisTargets) > 0 && info.skipPartial {
 		info.startedGenerateBuildActions = true
 		info.finishedGenerateBuildActions = true
 		return nil, nil
