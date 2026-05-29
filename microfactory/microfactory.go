@@ -51,7 +51,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"io/ioutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,24 +65,7 @@ import (
 
 var (
 	goToolDir = filepath.Join(runtime.GOROOT(), "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH)
-	relGoRoot = runtime.GOROOT()
 )
-
-func init() {
-	// make the GoRoot relative
-	if filepath.IsAbs(relGoRoot) {
-		pwd, err := os.Getwd()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to get the current directory: %s\n", err)
-			return
-		}
-		relGoRoot, err = filepath.Rel(pwd, relGoRoot)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to get the GOROOT relative path: %s\n", err)
-			return
-		}
-	}
-}
 
 // findGoVersion resolves the Go compiler version. This relies on the existence of the Go
 // prebuilt toolchain, so it must only be called inside Main() where the toolchain is mounted
@@ -101,10 +83,27 @@ func findGoVersion() string {
 	}
 }
 
+func getGoRoot() string {
+	relGoRoot := runtime.GOROOT()
+
+	if filepath.IsAbs(relGoRoot) {
+		pwd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to get the current directory: %s\n", err)
+			os.Exit(1)
+		}
+		relGoRoot, err = filepath.Rel(pwd, relGoRoot)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to get the GOROOT relative path: %s\n", err)
+			os.Exit(1)
+		}
+	}
+	return relGoRoot
+}
+
 type Config struct {
-	Race     bool
-	Verbose  bool
-	TrimPath string
+	Race    bool
+	Verbose bool
 
 	// GoVersion holds the compiler version, injected at startup.
 	GoVersion string
@@ -140,8 +139,8 @@ func (c *Config) Path(pkg string) (string, bool, error) {
 	for _, pkgPrefix := range c.pkgs {
 		if pkg == pkgPrefix {
 			return c.paths[pkgPrefix], true, nil
-		} else if strings.HasPrefix(pkg, pkgPrefix+"/") {
-			return filepath.Join(c.paths[pkgPrefix], strings.TrimPrefix(pkg, pkgPrefix+"/")), true, nil
+		} else if after, ok := strings.CutPrefix(pkg, pkgPrefix+"/"); ok {
+			return filepath.Join(c.paths[pkgPrefix], after), true, nil
 		}
 	}
 
@@ -282,6 +281,12 @@ func parseBuildComment(comment string) (matches, ok bool) {
 func (p *GoPackage) findDeps(config *Config, path string, allPackages *linkedDepSet) error {
 	// If this ever becomes too slow, we can look at reading the files once instead of twice
 	// But that just complicates things today, and we're already really fast.
+
+	if filepath.IsAbs(path) {
+		fmt.Fprintf(os.Stderr, "Error: findDeps path %q is an absolute path.\n", path)
+		os.Exit(1)
+	}
+
 	foundPkgs, err := parser.ParseDir(token.NewFileSet(), path, func(fi os.FileInfo) bool {
 		name := fi.Name()
 		if fi.IsDir() || strings.HasSuffix(name, "_test.go") || name[0] == '.' || name[0] == '_' {
@@ -480,20 +485,29 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 
 	endTrace := config.trace("check compile %s", p.Name)
 
-	p.pkgDir = filepath.Join(outDir, strings.Replace(p.Name, "/", "-", -1))
+	p.pkgDir = filepath.Join(outDir, strings.ReplaceAll(p.Name, "/", "-"))
 	p.output = filepath.Join(p.pkgDir, p.Name) + ".a"
 	shaFile := p.output + ".hash"
 
 	hash := sha1.New()
 	fmt.Fprintln(hash, runtime.GOOS, runtime.GOARCH, config.GoVersion)
 
+	srcRoot, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+
 	cmd := exec.Command(filepath.Join(goToolDir, "compile"),
 		"-N", "-l", // Disable optimization and inlining so that debugging works better
 		"-o", p.output,
 		"-p", p.Name,
-		"-complete", "-pack", "-nolocalimports")
+		"-complete", "-pack", "-nolocalimports",
+		// We explicitly don't track this -trimpath srcRoot in the hash as it's different for everyone, and
+		// moving the source tree shouldn't cause rebuilds
+		"-trimpath", srcRoot)
+
 	cmd.Env = []string{
-		"GOROOT=" + relGoRoot,
+		"GOROOT=" + getGoRoot(),
 	}
 	if !config.Race {
 		cmd.Args = append(cmd.Args, "-c", fmt.Sprintf("%d", runtime.NumCPU()))
@@ -502,15 +516,15 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 		cmd.Args = append(cmd.Args, "-race")
 		fmt.Fprintln(hash, "-race")
 	}
-	if config.TrimPath != "" {
-		cmd.Args = append(cmd.Args, "-trimpath", config.TrimPath)
-		fmt.Fprintln(hash, config.TrimPath)
-	}
 	for _, dep := range p.directDeps {
 		cmd.Args = append(cmd.Args, "-I", dep.pkgDir)
 		hash.Write(dep.hashResult)
 	}
 	for _, filename := range p.files {
+		if filepath.IsAbs(filename) {
+			fmt.Fprintf(os.Stderr, "File %q is an absolute path\n", filename)
+			os.Exit(1)
+		}
 		cmd.Args = append(cmd.Args, filename)
 		fmt.Fprintln(hash, filename)
 
@@ -538,7 +552,7 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 		rebuild = true
 	}
 	if !rebuild {
-		if oldSha, err := ioutil.ReadFile(shaFile); err == nil {
+		if oldSha, err := os.ReadFile(shaFile); err == nil {
 			rebuild = !bytes.Equal(oldSha, p.hashResult)
 		} else {
 			rebuild = true
@@ -551,7 +565,7 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 	}
 	defer un(config.trace("compile %s", p.Name))
 
-	err := os.RemoveAll(p.pkgDir)
+	err = os.RemoveAll(p.pkgDir)
 	if err != nil {
 		err = fmt.Errorf("%s: %v", p.Name, err)
 		p.failed = err
@@ -579,7 +593,7 @@ func (p *GoPackage) Compile(config *Config, outDir string) error {
 		return err
 	}
 
-	err = ioutil.WriteFile(shaFile, p.hashResult, 0666)
+	err = os.WriteFile(shaFile, p.hashResult, 0666)
 	if err != nil {
 		err = fmt.Errorf("%s: %v", p.Name, err)
 		p.failed = err
@@ -602,7 +616,7 @@ func (p *GoPackage) Link(config *Config, out string) error {
 	if !p.rebuilt {
 		if _, err := os.Stat(out); err != nil {
 			p.rebuilt = true
-		} else if oldSha, err := ioutil.ReadFile(shaFile); err != nil {
+		} else if oldSha, err := os.ReadFile(shaFile); err != nil {
 			p.rebuilt = true
 		} else {
 			p.rebuilt = !bytes.Equal(oldSha, p.hashResult)
@@ -633,7 +647,7 @@ func (p *GoPackage) Link(config *Config, out string) error {
 	cmd.Args = append(cmd.Args, p.output)
 	cmd.Stdin = nil
 	cmd.Env = []string{
-		"GOROOT=" + relGoRoot,
+		"GOROOT=" + getGoRoot(),
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -645,7 +659,7 @@ func (p *GoPackage) Link(config *Config, out string) error {
 		return fmt.Errorf("command %s failed with error %v", cmd.Args, err)
 	}
 
-	return ioutil.WriteFile(shaFile, p.hashResult, 0666)
+	return os.WriteFile(shaFile, p.hashResult, 0666)
 }
 
 func Build(config *Config, out, pkg string) (*GoPackage, error) {
@@ -703,7 +717,7 @@ func rebuildMicrofactory(config *Config, mybin string) bool {
 
 	cmd := exec.Command(mybin, os.Args[1:]...)
 	cmd.Env = []string{
-		"GOROOT=" + relGoRoot,
+		"GOROOT=" + getGoRoot(),
 	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -721,22 +735,29 @@ func Main() {
 	var output, mybin string
 	var config Config
 	pkgMap := pkgPathMappingVar{&config}
+	var srcRoot string
 
 	flags := flag.NewFlagSet("", flag.ExitOnError)
 	flags.BoolVar(&config.Race, "race", false, "enable data race detection.")
 	flags.BoolVar(&config.Verbose, "v", false, "Verbose")
 	flags.StringVar(&output, "o", "", "Output file")
 	flags.StringVar(&mybin, "b", "", "Microfactory binary location")
-	flags.StringVar(&config.TrimPath, "trimpath", "", "remove prefix from recorded source file paths")
 	flags.Var(&pkgMap, "pkg-path", "Mapping of package prefixes to file paths")
+	flags.StringVar(&srcRoot, "src-root", "", "root of source tree")
 	err := flags.Parse(os.Args[1:])
-	config.GoVersion = findGoVersion()
 
 	if err == flag.ErrHelp || flags.NArg() != 1 || output == "" {
 		fmt.Fprintln(os.Stderr, "Usage:", os.Args[0], "-o out/binary <main-package>")
 		flags.PrintDefaults()
 		os.Exit(1)
 	}
+
+	if err := os.Chdir(srcRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		os.Exit(1)
+	}
+
+	config.GoVersion = findGoVersion()
 
 	tracePath := filepath.Join(filepath.Dir(output), "."+filepath.Base(output)+".trace")
 	if traceFile, err := os.OpenFile(tracePath, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666); err == nil {
