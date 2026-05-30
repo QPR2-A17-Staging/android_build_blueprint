@@ -540,6 +540,36 @@ available variants:
 	}
 }
 
+func TestOnDemandVariant_MatchesAny(t *testing.T) {
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "A",
+			split: ["a"],
+			post_transition_deps: ["B:any_variation"],
+		}
+
+		transition_module {
+			name: "B",
+			split_any: true,
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	bGroup := ctx.moduleGroupFromName("B", nil)
+	found := false
+	for _, m := range bGroup.modules {
+		if m.variant.variations.get("transition") == "any_variation" {
+			found = true
+			if m.logicModule.(*transitionModule).properties.Mutated != "any_variation" {
+				t.Errorf("expected mutated property to be \"any_variation\", got %q", m.logicModule.(*transitionModule).properties.Mutated)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected variant \"any_variation\" to be created for module \"B\"")
+	}
+}
+
 func TestIsAddingDependency(t *testing.T) {
 	ctx, errs := testTransition(`
 		transition_module {
@@ -1028,35 +1058,44 @@ func TestAccessProviderFromOnDemandVariant(t *testing.T) {
 type transitionTestMutator struct{}
 
 func (transitionTestMutator) TransitionInfoFromVariation(s string) (TransitionInfo, error) {
-	return testTransitionInfo(s), nil
+	return testTransitionInfo{variation: s}, nil
 }
 
-type testTransitionInfo string
+type testTransitionInfo struct {
+	variation  string
+	matchesAny bool
+}
 
 func (t testTransitionInfo) Variation() string {
-	return string(t)
+	return t.variation
+}
+
+func (t testTransitionInfo) MatchesAny() bool {
+	return t.matchesAny
 }
 
 func (transitionTestMutator) Split(ctx BaseModuleContext) []TransitionInfo {
 	if split := ctx.Module().(*transitionModule).properties.Split; len(split) > 0 {
 		var transitionInfos []TransitionInfo
 		for _, s := range split {
-			transitionInfos = append(transitionInfos, testTransitionInfo(s))
+			transitionInfos = append(transitionInfos, testTransitionInfo{variation: s})
 		}
 		return transitionInfos
 	}
-	return []TransitionInfo{testTransitionInfo("")}
+	return []TransitionInfo{testTransitionInfo{variation: ""}}
 }
 
 func (transitionTestMutator) SplitOnDemand(ctx BaseModuleContext) []TransitionInfo {
+	var transitionInfos []TransitionInfo
 	if split := ctx.Module().(*transitionModule).properties.Split_on_demand; len(split) > 0 {
-		var transitionInfos []TransitionInfo
 		for _, s := range split {
-			transitionInfos = append(transitionInfos, testTransitionInfo(s))
+			transitionInfos = append(transitionInfos, testTransitionInfo{variation: s})
 		}
-		return transitionInfos
 	}
-	return []TransitionInfo{testTransitionInfo("")}
+	if ctx.Module().(*transitionModule).properties.Split_any {
+		transitionInfos = append(transitionInfos, testTransitionInfo{matchesAny: true})
+	}
+	return transitionInfos
 }
 
 func (transitionTestMutator) OutgoingTransition(ctx OutgoingTransitionContext, sourceVariation TransitionInfo) TransitionInfo {
@@ -1064,7 +1103,7 @@ func (transitionTestMutator) OutgoingTransition(ctx OutgoingTransitionContext, s
 		ctx.ModuleErrorf("Error: %s", *err)
 	}
 	if outgoing := ctx.Module().(*transitionModule).properties.Outgoing; outgoing != nil {
-		return testTransitionInfo(*outgoing)
+		return testTransitionInfo{variation: *outgoing}
 	}
 	return sourceVariation
 }
@@ -1075,11 +1114,11 @@ func (transitionTestMutator) IncomingTransition(ctx IncomingTransitionContext, i
 	}
 	if ctx.IsAddingDependency() {
 		if incoming := ctx.Module().(*transitionModule).properties.Post_transition_incoming; incoming != nil {
-			return testTransitionInfo(*incoming)
+			return testTransitionInfo{variation: *incoming}
 		}
 	}
 	if incoming := ctx.Module().(*transitionModule).properties.Incoming; incoming != nil {
-		return testTransitionInfo(*incoming)
+		return testTransitionInfo{variation: *incoming}
 	}
 	return incomingVariation
 }
@@ -1101,6 +1140,7 @@ type transitionModule struct {
 		Post_transition_reverse_variation_deps []string
 		Split                                  []string
 		Split_on_demand                        []string
+		Split_any                              bool
 		Outgoing                               *string
 		Incoming                               *string
 		Post_transition_incoming               *string
