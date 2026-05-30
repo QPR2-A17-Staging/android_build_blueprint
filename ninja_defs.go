@@ -48,6 +48,14 @@ func (d Deps) String() string {
 	}
 }
 
+type RemoteEnabledStatus int
+
+const (
+	RemoteEnabledDefault RemoteEnabledStatus = iota
+	RemoteEnabled
+	RemoteDisabled
+)
+
 type RemotePlatform int
 
 const (
@@ -66,21 +74,21 @@ type PoolParams struct {
 // definition.
 type RuleParams struct {
 	// These fields correspond to a Ninja variable of the same name.
-	Command2        Command        // The command that Ninja will run for the rule.
-	Command         string         // The command that Ninja will run for the rule.
-	Depfile         string         // The dependency file name.
-	Deps            Deps           // The format of the dependency file.
-	Description     string         // The description that Ninja will print for the rule.
-	Generator       bool           // Whether the rule generates the Ninja manifest file.
-	Pool            Pool           // The Ninja pool to which the rule belongs.
-	Restat          bool           // Whether Ninja should re-stat the rule's outputs.
-	Rspfile         string         // The response file.
-	RspfileContent  string         // The response file content.
-	SandboxDisabled bool           // Whether to disable sandboxing for this rule
-	Source          string         // A string identify the source of this rule, used to dedup rules in the reporting of certain metrics
-	Remote          bool           // Whether the rule is remote-executable.
-	RemotePlatform  RemotePlatform // The "platform" to run the action in, which determines the type of build machine.
-	RemoteTimeout   int            // The timeout in minutes, default 20
+	Command2        Command             // The command that Ninja will run for the rule.
+	Command         string              // The command that Ninja will run for the rule.
+	Depfile         string              // The dependency file name.
+	Deps            Deps                // The format of the dependency file.
+	Description     string              // The description that Ninja will print for the rule.
+	Generator       bool                // Whether the rule generates the Ninja manifest file.
+	Pool            Pool                // The Ninja pool to which the rule belongs.
+	Restat          bool                // Whether Ninja should re-stat the rule's outputs.
+	Rspfile         string              // The response file.
+	RspfileContent  string              // The response file content.
+	SandboxDisabled bool                // Whether to disable sandboxing for this rule
+	Source          string              // A string identify the source of this rule, used to dedup rules in the reporting of certain metrics
+	Remote          RemoteEnabledStatus // Whether the rule is remote-executable.
+	RemotePlatform  RemotePlatform      // The "platform" to run the action in, which determines the type of build machine.
+	RemoteTimeout   int                 // The timeout in minutes, default 20
 
 	// These fields are used internally in Blueprint
 	CommandDeps      []string   // Command-specific implicit dependencies to prepend to builds
@@ -387,7 +395,19 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 		return nil, fmt.Errorf("error parsing CommandDeps param: %s", err)
 	}
 
-	if params.Remote {
+	remote := false
+	switch params.Remote {
+	case RemoteDisabled:
+		remote = false
+	case RemoteEnabled:
+		remote = true
+	case RemoteEnabledDefault:
+		remote = false
+	default:
+		panic(fmt.Sprintf("unexpected blueprint.RemoteEnabledStatus: %#v", params.Remote))
+	}
+
+	if remote {
 		r.Variables["remote_enabled"] = simpleNinjaString("true")
 		switch params.RemotePlatform {
 		case RemotePlatformDefault:
