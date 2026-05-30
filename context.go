@@ -253,7 +253,7 @@ type Context struct {
 
 	partialAnalysisTargets []string
 
-	supportAnalysisTargets []string
+	mandatoryAnalysisTargets []string
 
 	// When true, findVariant will validate that `A -> B` variant resolution does not
 	// depend on any transitive dependencies of `B`
@@ -1139,8 +1139,8 @@ func (c *Context) SetPartialAnalysisTargets(targets string) {
 	}
 }
 
-func (c *Context) SetSupportAnalysisTargets(targets []string) {
-	c.supportAnalysisTargets = targets
+func (c *Context) SetMandatoryAnalysisTargets(targets []string) {
+	c.mandatoryAnalysisTargets = targets
 }
 
 func (c *Context) GetPartialAnalysisTargets() []string {
@@ -3675,7 +3675,7 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 					targetMap[t] = false
 				}
 				supportMap := make(map[string]bool)
-				for _, s := range c.supportAnalysisTargets {
+				for _, s := range c.mandatoryAnalysisTargets {
 					supportMap[s] = true
 				}
 				for _, sinfo := range c.singletonInfo {
