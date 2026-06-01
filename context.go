@@ -472,6 +472,7 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 			variantOnDemand = nil
 		} else {
 			variantOnDemand = c.createVariantOnDemand(possibleDeps, onDemandVariantForIncomingTransition.requestedOnDemandVariant.clone())
+			variantOnDemand.requestedOnDemandTransitionInfos = slices.Clone(onDemandVariantForIncomingTransition.requestedOnDemandTransitionInfos)
 		}
 
 		return variantOnDemand, errs
@@ -689,9 +690,11 @@ type moduleInfo struct {
 
 	moduleIncrementalInfo
 
-	createdOnDemand                   bool
-	createdOnDemandReplaceWith        *moduleInfo
+	createdOnDemand            bool
+	createdOnDemandReplaceWith *moduleInfo
+
 	requestedOnDemandVariant          variationMap
+	requestedOnDemandTransitionInfos  []TransitionInfo
 	noDepProvidersInVariantResolution bool
 	// Properties used to determine whether a requested on-demand variant can be created.
 	createdOnDemandIncompatible    bool
@@ -2468,12 +2471,16 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 				srcTransitionInfo = module.transitionInfos[transitionMutator.index]
 			}
 			if (!far || transitionMutator.neverFar) && srcTransitionInfo == nil && module.createdOnDemand {
-				variation := module.requestedOnDemandVariant.get(transitionMutator.name)
-				if variation != "" {
-					var err error
-					srcTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(variation)
-					if err != nil {
-						panic(err)
+				if transitionMutator.index < len(module.requestedOnDemandTransitionInfos) && module.requestedOnDemandTransitionInfos[transitionMutator.index] != nil {
+					srcTransitionInfo = module.requestedOnDemandTransitionInfos[transitionMutator.index]
+				} else {
+					variation := module.requestedOnDemandVariant.get(transitionMutator.name)
+					if variation != "" {
+						var err error
+						srcTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(variation)
+						if err != nil {
+							panic(err)
+						}
 					}
 				}
 			}
@@ -2549,6 +2556,11 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			if onDemandMatchingVariant != nil && variation == "" {
 				onDemandMatchingVariant.requestedOnDemandVariant.delete(transitionMutator.name)
 			} else if onDemandMatchingVariant != nil {
+				if len(onDemandMatchingVariant.requestedOnDemandTransitionInfos) == 0 {
+					onDemandMatchingVariant.requestedOnDemandTransitionInfos = make([]TransitionInfo, len(c.transitionMutators))
+				}
+				onDemandMatchingVariant.requestedOnDemandTransitionInfos[transitionMutator.index] = finalTransitionInfo
+
 				// Rerun till Mutate of the Transition mutator
 				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = variation
 				c.rerunMutatorsOnVariantOnDemand(onDemandMatchingVariant, onDemandFromMutatorIndex, transitionMutator.mutatorIndex, nil, config)
@@ -2684,6 +2696,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	if foundDep == nil { // Check if the dependency can be created on-demand.
 		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos); variantOnDemand != nil {
 			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
+			foundDep.requestedOnDemandTransitionInfos = slices.Clone(variantOnDemand.requestedOnDemandTransitionInfos)
 			foundDep.finishedMutator = mutatorIndex
 			newVariant = variantOnDemand.requestedOnDemandVariant.clone()
 		} else {
@@ -4166,6 +4179,8 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		module.newOnDemandReverseDeps = nil
 		module.createdOnDemandSupportedSplits = nil
 		module.group.cachedVariantsOnDemand = nil
+		module.requestedOnDemandVariant = variationMap{}
+		module.requestedOnDemandTransitionInfos = nil
 		module.group.passive = false
 	}
 

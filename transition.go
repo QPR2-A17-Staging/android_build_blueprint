@@ -441,7 +441,9 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 		variant, _ := mc.module.requestedOnDemandVariant.variations[t.name]
 		mc.module.variant = newVariant(mc.module, t.name, variant)
 		var onDemandVariantInfo TransitionInfo
-		if info, err := t.mutator.TransitionInfoFromVariation(variant); err == nil {
+		if t.index < len(mc.module.requestedOnDemandTransitionInfos) && mc.module.requestedOnDemandTransitionInfos[t.index] != nil {
+			onDemandVariantInfo = mc.module.requestedOnDemandTransitionInfos[t.index]
+		} else if info, err := t.mutator.TransitionInfoFromVariation(variant); err == nil {
 			onDemandVariantInfo = info
 		}
 		mc.context.setModuleTransitionInfo(mc.module, t, onDemandVariantInfo)
