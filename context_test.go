@@ -1531,7 +1531,7 @@ func TestDisallowedMutatorMethods(t *testing.T) {
 			name:              "replace_dependencies_if",
 			mutatorHandleFunc: func(handle MutatorHandle) { handle.UsesReplaceDependencies() },
 			mutatorFunc: func(ctx BottomUpMutatorContext) {
-				ctx.ReplaceDependenciesIf("bar", func(from Module, tag DependencyTag, to Module) bool { return false })
+				ctx.ReplaceDependenciesIf("bar", func(from Module, tag DependencyTag, to Module) bool { return false }, false)
 			},
 			expectedPanic: "method ReplaceDependenciesIf called from mutator that was not marked UsesReplaceDependencies",
 		},

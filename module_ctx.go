@@ -1062,7 +1062,7 @@ type BottomUpMutatorContext interface {
 	// as long as the supplied predicate returns true.
 	// Replacements don't take effect until after the mutator pass is finished.  May only
 	// be called by mutators that were marked with UsesReplaceDependencies during registration.
-	ReplaceDependenciesIf(string, ReplaceDependencyPredicate)
+	ReplaceDependenciesIf(string, ReplaceDependencyPredicate, bool)
 
 	// Rename all variants of a module.  The new name is not visible to calls to ModuleName,
 	// AddDependency or OtherModuleName until after this mutator pass is complete.  May only be called
@@ -1282,19 +1282,19 @@ func (mctx *mutatorContext) AddFarVariationDependencies(variations []Variation, 
 }
 
 func (mctx *mutatorContext) ReplaceDependencies(name string) {
-	mctx.ReplaceDependenciesIf(name, nil)
+	mctx.ReplaceDependenciesIf(name, nil, false)
 }
 
 type ReplaceDependencyPredicate func(from Module, tag DependencyTag, to Module) bool
 
-func (mctx *mutatorContext) ReplaceDependenciesIf(name string, predicate ReplaceDependencyPredicate) {
+func (mctx *mutatorContext) ReplaceDependenciesIf(name string, predicate ReplaceDependencyPredicate, allowMissing bool) {
 	if !mctx.mutator.usesReplaceDependencies {
 		panic(fmt.Errorf("method ReplaceDependenciesIf called from mutator that was not marked UsesReplaceDependencies"))
 	}
 
 	targets := mctx.context.moduleVariantsThatDependOn(name, mctx.module)
 
-	if len(targets) == 0 {
+	if len(targets) == 0 && !allowMissing {
 		panic(fmt.Errorf("ReplaceDependenciesIf could not find variant of %s that depends on %s variant %s",
 			name,
 			mctx.module.group.name,
