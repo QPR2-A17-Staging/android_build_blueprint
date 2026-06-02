@@ -74,6 +74,7 @@ type sandboxConfig interface {
 type SandboxedAction struct {
 	Name      string
 	Sandboxed bool
+	Remote    bool
 }
 
 // SandboxMetrics tracks the total number of rules and action sandboxing disabled
@@ -85,20 +86,21 @@ type SandboxMetrics struct {
 	actions       []SandboxedAction
 }
 
-func (s *SandboxMetrics) updateSandboxMetrics(name string, source string, isSandboxDisabled bool) {
-	if source != "" {
-		if _, ok := s.deduper.LoadOrStore(source, true); ok {
+func (s *SandboxMetrics) updateSandboxMetrics(name string, def *ruleDef) {
+	if def.Source != "" {
+		if _, ok := s.deduper.LoadOrStore(def.Source, true); ok {
 			return
 		}
-		name = source
+		name = def.Source
 	}
 	s.totalRules += 1
-	if isSandboxDisabled {
+	if def.SandboxDisabled {
 		s.disabledRules += 1
 	}
 	s.actions = append(s.actions, SandboxedAction{
 		Name:      name,
-		Sandboxed: !isSandboxDisabled,
+		Sandboxed: !def.SandboxDisabled,
+		Remote:    def.Remote,
 	})
 }
 
@@ -6699,20 +6701,20 @@ func (c *Context) RecordSandboxMetrics(config any) {
 
 	for rule, def := range c.globalRules {
 		name := c.nameTracker.Rule(rule)
-		metrics.updateSandboxMetrics(name, def.Source, def.SandboxDisabled)
+		metrics.updateSandboxMetrics(name, def)
 	}
 
 	for module := range c.iterateAllVariants() {
 		for _, r := range module.actionDefs.rules {
 			name := r.fullName(nil)
-			metrics.updateSandboxMetrics(name, r.def_.Source, r.def_.SandboxDisabled)
+			metrics.updateSandboxMetrics(name, r.def_)
 		}
 	}
 
 	for _, info := range c.singletonInfo {
 		for _, r := range info.actionDefs.rules {
 			name := r.fullName(nil)
-			metrics.updateSandboxMetrics(name, r.def_.Source, r.def_.SandboxDisabled)
+			metrics.updateSandboxMetrics(name, r.def_)
 		}
 	}
 

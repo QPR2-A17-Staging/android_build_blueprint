@@ -279,6 +279,7 @@ type ruleDef struct {
 	Pool             Pool
 	Variables        map[string]*ninjaString
 	SandboxDisabled  bool
+	Remote           bool
 	Source           string
 }
 
@@ -425,6 +426,7 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 			timeout = params.RemoteTimeout
 		}
 		r.Variables["remote_timeout"] = simpleNinjaString(strconv.Itoa(timeout) + "m")
+		r.Remote = true
 	}
 
 	return r, nil
