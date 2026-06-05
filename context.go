@@ -82,8 +82,11 @@ type SandboxedAction struct {
 type SandboxMetrics struct {
 	deduper       sync.Map
 	totalRules    int64
+	remotedRules  int64
 	disabledRules int64
 	actions       []SandboxedAction
+	totalBuilds   int64
+	remotedBuilds int64
 }
 
 func (s *SandboxMetrics) updateSandboxMetrics(name string, def *ruleDef) {
@@ -96,6 +99,9 @@ func (s *SandboxMetrics) updateSandboxMetrics(name string, def *ruleDef) {
 	s.totalRules += 1
 	if def.SandboxDisabled {
 		s.disabledRules += 1
+	}
+	if def.Remote {
+		s.remotedRules += 1
 	}
 	s.actions = append(s.actions, SandboxedAction{
 		Name:      name,
@@ -110,6 +116,18 @@ func (s *SandboxMetrics) TotalRules() int64 {
 
 func (s *SandboxMetrics) DisabledRules() int64 {
 	return s.disabledRules
+}
+
+func (s *SandboxMetrics) RemotedRules() int64 {
+	return s.remotedRules
+}
+
+func (s *SandboxMetrics) TotalBuilds() int64 {
+	return s.totalBuilds
+}
+
+func (s *SandboxMetrics) RemotedBuilds() int64 {
+	return s.remotedBuilds
 }
 
 func (s *SandboxMetrics) Actions() []SandboxedAction {
@@ -6707,6 +6725,9 @@ func (c *Context) RecordSandboxMetrics(config any) {
 		return
 	}
 
+	c.BeginEvent("record_sandbox_metrics")
+	defer c.EndEvent("record_sandbox_metrics")
+
 	metrics := &SandboxMetrics{}
 
 	for rule, def := range c.globalRules {
@@ -6715,6 +6736,17 @@ func (c *Context) RecordSandboxMetrics(config any) {
 	}
 
 	for module := range c.iterateAllVariants() {
+		for _, b := range module.actionDefs.buildDefs {
+			r, err := b.Rule.def(config)
+			if err == errRuleIsBuiltin {
+				// The only builtin rule is phony, which doesn't really count as it doesn't run code.
+				continue
+			}
+			if r.Remote {
+				metrics.remotedBuilds++
+			}
+			metrics.totalBuilds++
+		}
 		for _, r := range module.actionDefs.rules {
 			name := r.fullName(nil)
 			metrics.updateSandboxMetrics(name, r.def_)
@@ -6725,6 +6757,17 @@ func (c *Context) RecordSandboxMetrics(config any) {
 		for _, r := range info.actionDefs.rules {
 			name := r.fullName(nil)
 			metrics.updateSandboxMetrics(name, r.def_)
+		}
+		for _, b := range info.actionDefs.buildDefs {
+			r, err := b.Rule.def(config)
+			if err == errRuleIsBuiltin {
+				// The only builtin rule is phony, which doesn't really count as it doesn't run code.
+				continue
+			}
+			if r.Remote {
+				metrics.remotedBuilds++
+			}
+			metrics.totalBuilds++
 		}
 	}
 
