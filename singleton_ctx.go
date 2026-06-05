@@ -210,6 +210,8 @@ type SingletonContext interface {
 
 	// GetModuleProxy returns a module with the given name and variations, from the root namespace.
 	// It may return a nil ModuleProxy if the module doesn't exist.
+	// This is restricted to modules listed in toolDependencies of the singleton, plus
+	// any mandatory analyis targets.
 	GetModuleProxy(moduleName string, variant []Variation) ModuleProxy
 
 	// AddToolDependencies registers dependencies on module names. These dependencies are only used
@@ -569,6 +571,18 @@ func (s *singletonContext) OtherModuleNamespace(module ModuleOrProxy) Namespace 
 }
 
 func (s *singletonContext) GetModuleProxy(moduleName string, variant []Variation) ModuleProxy {
+	// Validate that moduleName exists in singleton's tool deps.
+	// This enforces that tools are declared for partial analysis.
+	exists := false
+	for _, tool := range append(s.singleton.toolDeps, s.context.mandatoryAnalysisTargets...) {
+		if moduleName == tool {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return ModuleProxy{nil}
+	}
 	return ModuleProxy{s.context.getModule(moduleName, variant)}
 }
 
