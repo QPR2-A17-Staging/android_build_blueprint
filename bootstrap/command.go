@@ -44,7 +44,9 @@ type Args struct {
 	// Debug data json file
 	ModuleDebugFile         string
 	IncrementalBuildActions bool
+	IncrementalProviderTest bool
 	IncrementalDebugFile    string
+	PartialAnalysisTargets  string
 }
 
 // RegisterGoModuleTypes adds module types to build tools written in golang
@@ -110,9 +112,16 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 	ctx.EndEvent("list_modules")
 
 	ctx.RegisterFirstBottomUpMutator("bootstrap_deps", BootstrapDeps).UsesReverseDependencies()
-	ctx.RegisterSingletonType("bootstrap", newSingletonFactory(), false)
+	ctx.RegisterSingletonType("bootstrap", newSingletonFactory(), false).SupportsPartial()
 	if !goModuleTypesAreWrapped {
 		RegisterGoModuleTypes(ctx)
+	}
+
+	if ctx.GetIncrementalAnalysis() {
+		err := ctx.RestoreGlobsFromCache(blueprint.JoinPath(ctx.SrcDir(), args.OutFile))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to restore globs from cache, continuing: %s", err)
+		}
 	}
 
 	ctx.BeginEvent("parse_bp")
@@ -167,6 +176,8 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 	go func() {
 		providersValidationChan <- ctx.VerifyProvidersWereUnchanged()
 	}()
+
+	ctx.RecordSandboxMetrics(config)
 
 	var out blueprint.StringWriterWriter
 	var buf *bufio.Writer

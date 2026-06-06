@@ -422,6 +422,8 @@ func NewConfigurableCase[T ConfigurableElements](patterns []ConfigurablePattern,
 			valueExpr = &parser.String{Value: *v}
 		case *bool:
 			valueExpr = &parser.Bool{Value: *v}
+		case *int64:
+			valueExpr = &parser.Int64{Value: *v}
 		case *[]string:
 			innerValues := make([]parser.Expression, 0, len(*v))
 			for _, x := range *v {
@@ -474,6 +476,8 @@ func configurableType(configuredType reflect.Type) (reflect.Type, error) {
 		return reflect.TypeOf(Configurable[string]{}), nil
 	case reflect.Bool:
 		return reflect.TypeOf(Configurable[bool]{}), nil
+	case reflect.Int64:
+		return reflect.TypeOf(Configurable[int64]{}), nil
 	case reflect.Slice:
 		switch configuredType.Elem().Kind() {
 		case reflect.String:
@@ -519,7 +523,7 @@ type Configurable[T ConfigurableElements] struct {
 }
 
 type postProcessor[T ConfigurableElements] struct {
-	f func(T) T
+	p ConfigurablePostProcessor[T]
 	// start and end represent the range of configurableInners
 	// that this postprocessor is applied to. When appending two configurables
 	// together, the start and end values will stay the same for the left
@@ -569,6 +573,10 @@ func NewConfigurable[T ConfigurableElements](conditions []ConfigurableCondition,
 	}
 }
 
+func NewEmptyConfigurable[T ConfigurableElements]() Configurable[T] {
+	return NewConfigurable[T](nil, nil)
+}
+
 func NewSimpleConfigurable[T ConfigurableElements](value T) Configurable[T] {
 	return NewConfigurable(nil, []ConfigurableCase[T]{
 		NewConfigurableCase(nil, &value),
@@ -598,13 +606,17 @@ func (c *Configurable[T]) AppendSimpleValue(value T) {
 	c.inner.appendSimpleValue(value)
 }
 
+type ConfigurablePostProcessor[T ConfigurableElements] interface {
+	PostProcess(T) T
+}
+
 // AddPostProcessor adds a function that will modify the result of
 // Get() when Get() is called. It operates on all the current contents
 // of the Configurable property, but if other values are appended to
 // the Configurable property afterwards, the postProcessor will not run
 // on them. This can be useful to essentially modify a configurable
 // property without evaluating it.
-func (c *Configurable[T]) AddPostProcessor(p func(T) T) {
+func (c *Configurable[T]) AddPostProcessor(p ConfigurablePostProcessor[T]) {
 	// Add the new postProcessor on top of the tallest stack of postProcessors.
 	// See Configurable.evaluate for more details on the postProcessors algorithm
 	// and data structure.
@@ -615,7 +627,7 @@ func (c *Configurable[T]) AddPostProcessor(p func(T) T) {
 	}
 	if len(*c.postProcessors) == 0 {
 		*c.postProcessors = [][]postProcessor[T]{{{
-			f:     p,
+			p:     p,
 			start: 0,
 			end:   num_links,
 		}}}
@@ -629,7 +641,7 @@ func (c *Configurable[T]) AddPostProcessor(p func(T) T) {
 			}
 		}
 		(*c.postProcessors)[deepestI] = append((*c.postProcessors)[deepestI], postProcessor[T]{
-			f:     p,
+			p:     p,
 			start: 0,
 			end:   num_links,
 		})
@@ -639,18 +651,33 @@ func (c *Configurable[T]) AddPostProcessor(p func(T) T) {
 // Get returns the final value for the configurable property.
 // A configurable property may be unset, in which case Get will return nil.
 func (c *Configurable[T]) Get(evaluator ConfigurableEvaluator) ConfigurableOptional[T] {
-	result := c.evaluate(c.propertyName, evaluator)
-	return configuredValuePtrToOptional(result)
+	result, err := c.GetOrErr(evaluator)
+	if err != nil {
+		evaluator.PropertyErrorf(c.propertyName, "%s", err.Error())
+	}
+	return result
 }
 
 // GetOrDefault is the same as Get, but will return the provided default value if the property was unset.
 func (c *Configurable[T]) GetOrDefault(evaluator ConfigurableEvaluator, defaultValue T) T {
-	result := c.evaluate(c.propertyName, evaluator)
+	result, err := c.evaluate(c.propertyName, evaluator)
+	if err != nil {
+		evaluator.PropertyErrorf(c.propertyName, "%s", err.Error())
+		result = nil
+	}
 	if result != nil {
 		// Copy the result so that it can't be changed from soong
 		return copyConfiguredValue(*result)
 	}
 	return defaultValue
+}
+
+func (c *Configurable[T]) GetOrErr(evaluator ConfigurableEvaluator) (ConfigurableOptional[T], error) {
+	result, err := c.evaluate(c.propertyName, evaluator)
+	if err != nil {
+		result = nil
+	}
+	return configuredValuePtrToOptional(result), err
 }
 
 type valueAndIndices[T ConfigurableElements] struct {
@@ -665,9 +692,9 @@ type valueAndIndices[T ConfigurableElements] struct {
 	end   int
 }
 
-func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEvaluator) *T {
+func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEvaluator) (*T, error) {
 	if c.inner == nil {
-		return nil
+		return nil, nil
 	}
 
 	if len(*c.postProcessors) == 0 {
@@ -709,7 +736,10 @@ func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEv
 
 	var currentValues []valueAndIndices[T]
 	for curr, i := c.inner, 0; curr != nil; curr, i = curr.next, i+1 {
-		value := curr.single.evaluateNonTransitive(propertyName, evaluator)
+		value, err := curr.single.evaluateNonTransitive(propertyName, evaluator)
+		if err != nil {
+			return nil, err
+		}
 		currentValues = append(currentValues, valueAndIndices[T]{
 			value:   value,
 			replace: curr.replace,
@@ -719,7 +749,7 @@ func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEv
 	}
 
 	if c.postProcessors == nil || len(*c.postProcessors) == 0 {
-		return mergeValues(currentValues).value
+		return mergeValues(currentValues).value, nil
 	}
 
 	foundPostProcessor := true
@@ -743,7 +773,7 @@ func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEv
 				newValues = append(newValues, currentValues[i:startI]...)
 				merged := mergeValues(currentValues[startI:endI])
 				if merged.value != nil {
-					processed := postProcessor.f(*merged.value)
+					processed := postProcessor.p.PostProcess(*merged.value)
 					merged.value = &processed
 				}
 				newValues = append(newValues, merged)
@@ -754,7 +784,7 @@ func (c *Configurable[T]) evaluate(propertyName string, evaluator ConfigurableEv
 		currentValues = newValues
 	}
 
-	return mergeValues(currentValues).value
+	return mergeValues(currentValues).value, nil
 }
 
 func mergeValues[T ConfigurableElements](values []valueAndIndices[T]) valueAndIndices[T] {
@@ -774,46 +804,45 @@ func mergeValues[T ConfigurableElements](values []valueAndIndices[T]) valueAndIn
 	return result
 }
 
-func (c *configurableInner[T]) evaluate(propertyName string, evaluator ConfigurableEvaluator) *T {
+func (c *configurableInner[T]) evaluate(propertyName string, evaluator ConfigurableEvaluator) (*T, error) {
 	if c == nil {
-		return nil
+		return nil, nil
 	}
 	if c.next == nil {
 		return c.single.evaluateNonTransitive(propertyName, evaluator)
 	}
+	v1, err := c.single.evaluateNonTransitive(propertyName, evaluator)
+	if err != nil {
+		return nil, err
+	}
+	v2, err := c.next.evaluate(propertyName, evaluator)
+	if err != nil {
+		return nil, err
+	}
 	if c.replace {
-		return replaceConfiguredValues(
-			c.single.evaluateNonTransitive(propertyName, evaluator),
-			c.next.evaluate(propertyName, evaluator),
-		)
+		return replaceConfiguredValues(v1, v2), nil
 	} else {
-		return appendConfiguredValues(
-			c.single.evaluateNonTransitive(propertyName, evaluator),
-			c.next.evaluate(propertyName, evaluator),
-		)
+		return appendConfiguredValues(v1, v2), nil
 	}
 }
 
-func (c *singleConfigurable[T]) evaluateNonTransitive(propertyName string, evaluator ConfigurableEvaluator) *T {
+func (c *singleConfigurable[T]) evaluateNonTransitive(propertyName string, evaluator ConfigurableEvaluator) (*T, error) {
 	for i, case_ := range c.cases {
 		if len(c.conditions) != len(case_.patterns) {
-			evaluator.PropertyErrorf(propertyName, "Expected each case to have as many patterns as conditions. conditions: %d, len(cases[%d].patterns): %d", len(c.conditions), i, len(case_.patterns))
-			return nil
+			return nil, fmt.Errorf("Expected each case to have as many patterns as conditions. conditions: %d, len(cases[%d].patterns): %d", len(c.conditions), i, len(case_.patterns))
 		}
 	}
 	if len(c.conditions) == 0 {
 		if len(c.cases) == 0 {
-			return nil
+			return nil, nil
 		} else if len(c.cases) == 1 {
 			if result, err := expressionToConfiguredValue[T](c.cases[0].value, c.scope); err != nil {
-				evaluator.PropertyErrorf(propertyName, "%s", err.Error())
-				return nil
+				return nil, err
 			} else {
-				return result
+				return result, nil
 			}
 		} else {
-			evaluator.PropertyErrorf(propertyName, "Expected 0 or 1 branches in an unconfigured select, found %d", len(c.cases))
-			return nil
+			return nil, fmt.Errorf("Expected 0 or 1 branches in an unconfigured select, found %d", len(c.cases))
 		}
 	}
 	values := make([]ConfigurableValue, len(c.conditions))
@@ -827,8 +856,7 @@ func (c *singleConfigurable[T]) evaluateNonTransitive(propertyName string, evalu
 		allMatch := true
 		for i, pat := range case_.patterns {
 			if !pat.matchesValueType(values[i]) {
-				evaluator.PropertyErrorf(propertyName, "Expected all branches of a select on condition %s to have type %s, found %s", c.conditions[i].String(), values[i].typ.String(), pat.typ.String())
-				return nil
+				return nil, fmt.Errorf("Expected all branches of a select on condition %s to have type %s, found %s", c.conditions[i].String(), values[i].typ.String(), pat.typ.String())
 			}
 			if !pat.matchesValue(values[i]) {
 				allMatch = false
@@ -839,8 +867,7 @@ func (c *singleConfigurable[T]) evaluateNonTransitive(propertyName string, evalu
 		if allMatch && !foundMatch {
 			newScope := createScopeWithBindings(c.scope, case_.patterns, values)
 			if r, err := expressionToConfiguredValue[T](case_.value, newScope); err != nil {
-				evaluator.PropertyErrorf(propertyName, "%s", err.Error())
-				return nil
+				return nil, err
 			} else {
 				result = r
 			}
@@ -848,11 +875,10 @@ func (c *singleConfigurable[T]) evaluateNonTransitive(propertyName string, evalu
 		}
 	}
 	if foundMatch {
-		return result
+		return result, nil
 	}
 
-	evaluator.PropertyErrorf(propertyName, "%s had value %s, which was not handled by the select statement", c.conditions[nonMatchingIndex].String(), values[nonMatchingIndex].String())
-	return nil
+	return nil, fmt.Errorf("%s had value %s, which was not handled by the select statement", c.conditions[nonMatchingIndex].String(), values[nonMatchingIndex].String())
 }
 
 func createScopeWithBindings(parent *parser.Scope, patterns []ConfigurablePattern, values []ConfigurableValue) *parser.Scope {
@@ -917,6 +943,8 @@ func appendConfiguredValues[T ConfigurableElements](a, b *T) *T {
 			result = result || *any(b).(*bool)
 		}
 		return any(&result).(*T)
+	case *int64:
+		panic(`ints cannot be appended, tag the Configurable field with android:"replace_instead_of_append"`)
 	default:
 		panic("Should be unreachable")
 	}
@@ -1287,6 +1315,8 @@ func configuredValueToExpression[T ConfigurableElements](value T) parser.Express
 			values = append(values, &parser.String{Value: x})
 		}
 		return &parser.List{Values: values}
+	case int64:
+		return &parser.Int64{Value: v}
 	default:
 		panic("unhandled type in configuredValueToExpression")
 	}
@@ -1353,6 +1383,8 @@ func promoteValueToConfigurable(origional reflect.Value) reflect.Value {
 			expr = &parser.String{Value: origional.String()}
 		case reflect.Bool:
 			expr = &parser.Bool{Value: origional.Bool()}
+		case reflect.Int64:
+			expr = &parser.Int64{Value: origional.Int()}
 		case reflect.Slice:
 			strList := origional.Interface().([]string)
 			exprList := make([]parser.Expression, 0, len(strList))
@@ -1361,7 +1393,7 @@ func promoteValueToConfigurable(origional reflect.Value) reflect.Value {
 			}
 			expr = &parser.List{Values: exprList}
 		default:
-			panic("can only convert string/bool/[]string to configurable")
+			panic("can only convert string/bool/int64/[]string to configurable")
 		}
 	}
 	switch kind {
@@ -1386,6 +1418,17 @@ func promoteValueToConfigurable(origional reflect.Value) reflect.Value {
 				},
 			},
 			postProcessors: &[][]postProcessor[bool]{},
+		})
+	case reflect.Int64:
+		return reflect.ValueOf(Configurable[int64]{
+			inner: &configurableInner[int64]{
+				single: singleConfigurable[int64]{
+					cases: []ConfigurableCase[int64]{{
+						value: expr,
+					}},
+				},
+			},
+			postProcessors: &[][]postProcessor[int64]{},
 		})
 	case reflect.Slice:
 		return reflect.ValueOf(Configurable[[]string]{

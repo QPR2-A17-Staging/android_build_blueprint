@@ -16,18 +16,16 @@ package blueprint
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"text/scanner"
 
 	"github.com/google/blueprint/parser"
-	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
-	"github.com/google/blueprint/uniquelist"
 )
 
 // A Module handles generating all of the Ninja build actions needed to build a
@@ -104,6 +102,8 @@ type Module interface {
 	// case.
 	Name() string
 
+	BaseModuleName() string
+
 	// GenerateBuildActions is called by the Context that created the Module
 	// during its generate phase.  This call should generate all Ninja build
 	// actions (rules, pools, and build statements) needed to build the module.
@@ -168,8 +168,20 @@ func (m ModuleProxy) IsNil() bool {
 	return m.moduleInfo == nil
 }
 
-func (m ModuleProxy) IncrementalInfo() (bool, bool) {
-	return m.moduleInfo.incrementalSupported, m.moduleInfo.incrementalRestored
+type IncrementalMetricsInfo struct {
+	IncrementalRestored        bool
+	HasUnrestoredProvider      []atomic.Bool
+	ProviderInitialValueHashes []proptools.Hash
+	IncrementalSupported       bool
+}
+
+func (m ModuleProxy) IncrementalInfo() *IncrementalMetricsInfo {
+	return &IncrementalMetricsInfo{
+		IncrementalRestored:        m.moduleInfo.incrementalRestored,
+		HasUnrestoredProvider:      m.moduleInfo.hasUnrestoredProvider,
+		ProviderInitialValueHashes: m.moduleInfo.providerInitialValueHashes,
+		IncrementalSupported:       true,
+	}
 }
 
 func (m ModuleProxy) Name() string {
@@ -243,6 +255,11 @@ type EarlyModuleContext interface {
 	// ModuleErrorf reports an error at the line number of the module type in the module definition.
 	ModuleErrorf(fmt string, args ...interface{})
 
+	// ContinuableModuleErrorf reports an error at the line number of the module type in the module definition.
+	// The build will keep running and reporting more "continuable" errors instead of failing early like regular
+	// ModuleErrorf, but will eventually fail.
+	ContinuableModuleErrorf(fmt string, args ...interface{})
+
 	// PropertyErrorf reports an error at the line number of a property in the module definition.
 	PropertyErrorf(property, fmt string, args ...interface{})
 
@@ -261,10 +278,6 @@ type EarlyModuleContext interface {
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
 	GlobWithDeps(pattern string, excludes []string) ([]string, error)
-
-	// Fs returns a pathtools.Filesystem that can be used to interact with files.  Using the Filesystem interface allows
-	// the module to be used in build system tests that run against a mock filesystem.
-	Fs() pathtools.FileSystem
 
 	// AddNinjaFileDeps adds dependencies on the specified files to the rule that creates the ninja manifest.  The
 	// primary builder will be rerun whenever the specified files are modified.
@@ -290,10 +303,6 @@ type EarlyModuleContext interface {
 type BaseModuleContext interface {
 	EarlyModuleContext
 
-	// GetDirectDepWithTag returns the Module the direct dependency with the specified name, or nil if
-	// none exists.  It panics if the dependency does not have the specified tag.
-	GetDirectDepWithTag(name string, tag DependencyTag) Module
-
 	GetDirectDepProxyWithTag(name string, tag DependencyTag) ModuleProxy
 
 	// VisitDirectDeps calls visit for each direct dependency.  If there are multiple direct dependencies on the same
@@ -306,33 +315,6 @@ type BaseModuleContext interface {
 
 	VisitDirectDepsProxy(visit func(proxy ModuleProxy))
 
-	// VisitDirectDepsIf calls pred for each direct dependency, and if pred returns true calls visit.  If there are
-	// multiple direct dependencies on the same module pred and visit will be called multiple times on that module and
-	// OtherModuleDependencyTag will return a different tag for each.
-	//
-	// The Module passed to the visit function should not be retained outside of the visit function, it may be
-	// invalidated by future mutators.
-	VisitDirectDepsIf(pred func(Module) bool, visit func(Module))
-
-	// VisitDepsDepthFirst calls visit for each transitive dependency, traversing the dependency tree in depth first
-	// order. visit will only be called once for any given module, even if there are multiple paths through the
-	// dependency tree to the module or multiple direct dependencies with different tags.  OtherModuleDependencyTag will
-	// return the tag for the first path found to the module.
-	//
-	// The Module passed to the visit function should not be retained outside of the visit function, it may be
-	// invalidated by future mutators.
-	VisitDepsDepthFirst(visit func(Module))
-
-	// VisitDepsDepthFirstIf calls pred for each transitive dependency, and if pred returns true calls visit, traversing
-	// the dependency tree in depth first order.  visit will only be called once for any given module, even if there are
-	// multiple paths through the dependency tree to the module or multiple direct dependencies with different tags.
-	// OtherModuleDependencyTag will return the tag for the first path found to the module.  The return value of pred
-	// does not affect which branches of the tree are traversed.
-	//
-	// The Module passed to the visit function should not be retained outside of the visit function, it may be
-	// invalidated by future mutators.
-	VisitDepsDepthFirstIf(pred func(Module) bool, visit func(Module))
-
 	// WalkDeps calls visit for each transitive dependency, traversing the dependency tree in top down order.  visit may
 	// be called multiple times for the same (child, parent) pair if there are multiple direct dependencies between the
 	// child and parent with different tags.  OtherModuleDependencyTag will return the tag for the currently visited
@@ -344,29 +326,13 @@ type BaseModuleContext interface {
 
 	WalkDepsProxy(visit func(ModuleProxy, ModuleProxy) bool)
 
-	// PrimaryModule returns the first variant of the current module.  Variants of a module are always visited in
-	// order by mutators and GenerateBuildActions, so the data created by the current mutator can be read from the
-	// Module returned by PrimaryModule without data races.  This can be used to perform singleton actions that are
-	// only done once for all variants of a module.
-	PrimaryModule() Module
+	// IsPrimaryModule returns if the current module is the first variant.  This can be used to perform singleton
+	// actions that are only done once for all variants of a module.
+	IsPrimaryModule() bool
 
-	// IsPrimaryModule returns if the current module is the first variant.  Variants of a module are always visited in
-	// order by mutators and GenerateBuildActions, so the data created by the current mutator can be read from the
-	// Module returned by PrimaryModule without data races.  This can be used to perform singleton actions that are
-	// only done once for all variants of a module.
-	IsPrimaryModule(module ModuleOrProxy) bool
-
-	// FinalModule returns the last variant of the current module.  Variants of a module are always visited in
-	// order by mutators and GenerateBuildActions, so the data created by the current mutator can be read from all
-	// variants using VisitAllModuleVariants if the current module == FinalModule().  This can be used to perform
-	// singleton actions that are only done once for all variants of a module.
-	FinalModule() Module
-
-	// IsFinalModule returns if the current module is the last variant.  Variants of a module are always visited in
-	// order by mutators and GenerateBuildActions, so the data created by the current mutator can be read from all
-	// variants using VisitAllModuleVariants if the current module is the last one.  This can be used to perform
-	// singleton actions that are only done once for all variants of a module.
-	IsFinalModule(module ModuleOrProxy) bool
+	// IsFinalModule returns if the current module is the last variant.  This can be used to perform singleton
+	// actions that are only done once for all variants of a module.
+	IsFinalModule() bool
 
 	// OtherModuleName returns the name of another Module.  See BaseModuleContext.ModuleName for more information.
 	// It is intended for use inside the visit functions of Visit* and WalkDeps.
@@ -469,6 +435,9 @@ type BaseModuleContext interface {
 	RegisterConfigurableEvaluator(evaluator proptools.ConfigurableEvaluator)
 
 	base() *baseModuleContext
+
+	// Returns true if the module should be saved in the context object used by Android tests.
+	CaptureModuleForTests() bool
 }
 
 type DynamicDependerModuleContext BottomUpMutatorContext
@@ -479,8 +448,6 @@ type ModuleContext interface {
 	// ModuleSubDir returns a unique name for the current variant of a module that can be used as part of the path
 	// to ensure that each variant of a module gets its own intermediates directory to write to.
 	ModuleSubDir() string
-
-	ModuleCacheKey() string
 
 	// Variable creates a new ninja variable scoped to the module.  It can be referenced by calls to Rule and Build
 	// in the same module.
@@ -506,14 +473,15 @@ type ModuleContext interface {
 var _ BaseModuleContext = (*baseModuleContext)(nil)
 
 type baseModuleContext struct {
-	context        *Context
-	config         interface{}
-	module         *moduleInfo
-	errs           []error
-	visitingParent *moduleInfo
-	visitingDep    depInfo
-	ninjaFileDeps  []string
-	evaluator      proptools.ConfigurableEvaluator
+	context           *Context
+	config            interface{}
+	module            *moduleInfo
+	errs              []error
+	continuableErrors []error
+	visitingParent    *moduleInfo
+	visitingDep       depInfo
+	ninjaFileDeps     []string
+	evaluator         proptools.ConfigurableEvaluator
 }
 
 func (d *baseModuleContext) moduleInfo() *moduleInfo {
@@ -562,6 +530,12 @@ func (d *baseModuleContext) error(err error) {
 	}
 }
 
+func (d *baseModuleContext) continuableError(err error) {
+	if err != nil {
+		d.continuableErrors = append(d.continuableErrors, err)
+	}
+}
+
 func (d *baseModuleContext) Errorf(pos scanner.Position,
 	format string, args ...interface{}) {
 
@@ -575,6 +549,12 @@ func (d *baseModuleContext) ModuleErrorf(format string,
 	args ...interface{}) {
 
 	d.error(d.context.moduleErrorf(d.module, format, args...))
+}
+
+func (d *baseModuleContext) ContinuableModuleErrorf(format string,
+	args ...interface{}) {
+
+	d.continuableError(d.context.moduleErrorf(d.module, format, args...))
 }
 
 func (d *baseModuleContext) PropertyErrorf(property, format string,
@@ -597,21 +577,20 @@ func (d *baseModuleContext) GlobWithDeps(pattern string,
 	excludes []string) ([]string, error) {
 	result, err := d.context.glob(pattern, excludes)
 	if err == nil && d.context.incrementalEnabled {
-		hash, err := proptools.CalculateHash(result)
+		hash, err := proptools.CalculateHash(stringList(result))
 		if err != nil {
 			panic(newPanicErrorf(err, "failed to calculate hash for glob result: %s", d.ModuleName()))
 		}
-		d.module.globCache = append(d.module.globCache, globResultCache{
+		cacheResult := globResultCache{
 			Pattern:  pattern,
 			Excludes: excludes,
 			Result:   hash,
-		})
+		}
+		if !slices.ContainsFunc(d.module.globCache, func(entry globResultCache) bool { return entry.equal(cacheResult) }) {
+			d.module.globCache = append(d.module.globCache, cacheResult)
+		}
 	}
 	return result, err
-}
-
-func (d *baseModuleContext) Fs() pathtools.FileSystem {
-	return d.context.fs
 }
 
 func (d *baseModuleContext) Namespace() Namespace {
@@ -620,6 +599,23 @@ func (d *baseModuleContext) Namespace() Namespace {
 
 func (d *baseModuleContext) HasMutatorFinished(mutatorName string) bool {
 	return d.context.HasMutatorFinished(mutatorName)
+}
+
+// storeCoreModuleInfo creates a copy of moduleInfo in moduleGroup.
+// This is intended to be called at the end of defaults mutator.
+func (d *baseModuleContext) storeCoreModuleInfo() {
+	// Create a minimal copy of the properties of moduleInfo.
+	// TODO (b/448182009): Add more properties if needed.
+	newLogicModule, newProperties := d.context.cloneLogicModule(d.module)
+	newModule := moduleInfo{
+		logicModule:       newLogicModule,
+		properties:        newProperties,
+		directDeps:        slices.Clone(d.module.directDeps),
+		factory:           d.module.factory,
+		relBlueprintsFile: d.module.relBlueprintsFile,
+		pos:               d.module.pos,
+	}
+	d.module.group.coreModuleInfo = newModule
 }
 
 var _ ModuleContext = (*moduleContext)(nil)
@@ -713,7 +709,7 @@ func (m *baseModuleContext) OtherModuleDependencyVariantExists(variations []Vari
 	if possibleDeps == nil {
 		return false
 	}
-	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, variations, false, false)
+	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, variations, false, false, m.module.startedMutator)
 	if errs != nil {
 		panic(errors.Join(errs...))
 	}
@@ -725,7 +721,7 @@ func (m *baseModuleContext) OtherModuleFarDependencyVariantExists(variations []V
 	if possibleDeps == nil {
 		return false
 	}
-	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, variations, true, false)
+	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, variations, true, false, m.module.startedMutator)
 	if errs != nil {
 		panic(errors.Join(errs...))
 	}
@@ -737,7 +733,7 @@ func (m *baseModuleContext) OtherModuleReverseDependencyVariantExists(name strin
 	if possibleDeps == nil {
 		return false
 	}
-	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, nil, false, true)
+	found, _, errs := m.context.findVariant(m.config, m.module, nil, possibleDeps, nil, false, true, m.module.startedMutator)
 	if errs != nil {
 		panic(errors.Join(errs...))
 	}
@@ -746,6 +742,9 @@ func (m *baseModuleContext) OtherModuleReverseDependencyVariantExists(name strin
 
 func (m *baseModuleContext) OtherModuleProvider(logicModule ModuleOrProxy, provider AnyProviderKey) (any, bool) {
 	if logicModule == nil {
+		return nil, false
+	}
+	if m.module != logicModule.info() && m.module.noDepProvidersInVariantResolution {
 		return nil, false
 	}
 	return m.context.provider(logicModule.info(), provider.provider())
@@ -766,170 +765,12 @@ func (m *baseModuleContext) SetProvider(provider AnyProviderKey, value interface
 	m.context.setProvider(m.module, provider.provider(), value)
 }
 
-func (m *moduleContext) restoreModuleBuildActions() bool {
-	// Whether the above conditions are true and we can try to restore from
-	// the cache for this module, i.e., no env, product variables and Soong
-	// code changes.
-	incrementalAnalysis := false
-	var cacheKey *BuildActionCacheKey = nil
-	if im, ok := m.module.logicModule.(Incremental); ok {
-		m.module.incrementalSupported = im.IncrementalSupported()
-	}
-
-	// Whether the incremental flag is set and the module type supports
-	// incremental, this will decide weather to cache the data for the module.
-	if m.context.GetIncrementalEnabled() && m.module.incrementalSupported {
-		incrementalAnalysis = m.context.GetIncrementalAnalysis()
-		hash, err := proptools.CalculateHash(m.module.properties)
-		if err != nil {
-			panic(newPanicErrorf(err, "failed to calculate properties hash"))
-		}
-		cacheInput := new(BuildActionCacheInput)
-		cacheInput.PropertiesHash = hash
-		var deps []ModuleProxy
-		m.VisitDirectDepsProxy(func(module ModuleProxy) {
-			cacheInput.ProvidersHash =
-				append(cacheInput.ProvidersHash, module.info().providerInitialValueHashes)
-			if m.context.incrementalDebugFile != "" {
-				deps = append(deps, module)
-			}
-		})
-		hash, err = proptools.CalculateHash(cacheInput)
-		if err != nil {
-			panic(newPanicErrorf(err, "failed to calculate cache input hash"))
-		}
-		cacheKey = &BuildActionCacheKey{
-			Id: m.ModuleCacheKey(),
-		}
-		m.module.buildActionCacheKey = cacheKey
-		m.module.buildActionInputHash = hash
-		if m.context.incrementalDebugFile != "" {
-			m.module.incrementalDebugInfo = incrementalDebugData(m, deps, cacheInput)
-		}
-	}
-
-	if incrementalAnalysis {
-		// Try to restore from cache if there is a cache hit
-		data, err := m.context.buildActionsCache.readBuildAction(m.context.EncContext, cacheKey)
-		if err != nil {
-			panic(err)
-		}
-		if data == nil || m.module.buildActionInputHash != data.InputHash {
-			return false
-		}
-		for _, glob := range data.GlobCache {
-			result, err := m.context.glob(glob.Pattern, glob.Excludes)
-			if err != nil {
-				panic(newPanicErrorf(err, "failed to glob for cached module: %s %s %v", m.ModuleName(), glob.Pattern, glob.Excludes))
-			}
-			hash, err := proptools.CalculateHash(result)
-			if err != nil {
-				panic(newPanicErrorf(err, "failed to calculate hash for cached glob result: %s", m.ModuleName()))
-			}
-			if hash != glob.Result {
-				return false
-			}
-		}
-
-		if m.module.providerInitialValueHashes == nil {
-			m.module.providerInitialValueHashes = make([]uint64, len(providerRegistry))
-		}
-
-		m.module.incrementalRestored = true
-
-		for _, provider := range data.ProviderHashes {
-			m.module.providerInitialValueHashes[provider.Id.id] = provider.Hash
-			// We need to restore all the providers before we cache singletons, so do
-			// it here so the work can be run more in parallel.
-			maybeRestoreProviders(m.context, m.module, provider.Id)
-		}
-
-		m.module.orderOnlyStrings = data.OrderOnlyStrings
-		m.module.globCache = data.GlobCache
-		for _, str := range data.OrderOnlyStrings {
-			if !strings.HasPrefix(str, "dedup-") {
-				continue
-			}
-			orderOnlyStrings, ok := m.context.orderOnlyStringsCache[str]
-			if !ok {
-				panic(fmt.Errorf("no cached value found for order only dep: %s", str))
-			}
-			key := uniquelist.Make(orderOnlyStrings)
-			if info, loaded := m.context.orderOnlyStrings.LoadOrStore(key, &orderOnlyStringsInfo{
-				dedup:       true,
-				incremental: true,
-			}); loaded {
-				for {
-					cpy := *info
-					cpy.dedup = true
-					cpy.incremental = true
-					if m.context.orderOnlyStrings.CompareAndSwap(key, info, &cpy) {
-						break
-					}
-					if info, loaded = m.context.orderOnlyStrings.Load(key); !loaded {
-						// This shouldn't happen
-						panic("order only string was removed unexpectedly")
-					}
-				}
-			}
-		}
-	}
-
-	return m.module.incrementalRestored
-}
-
-type depProviders struct {
-	Name      string   `json:"dep_name"`
-	Type      string   `json:"dep_type"`
-	Variant   string   `json:"dep_variant"`
-	Providers []string `json:"dep_provider_hash"`
-}
-
-func incrementalDebugData(m *moduleContext, deps []ModuleProxy, inputHash *BuildActionCacheInput) []byte {
-	info := struct {
-		Name      string         `json:"name"`
-		CacheKey  string         `json:"cache_key"`
-		Type      string         `json:"type"`
-		Variant   string         `json:"variant"`
-		PropHash  uint64         `json:"properties_hash"`
-		Providers []depProviders `json:"providers"`
-	}{
-		Name:     m.module.logicModule.Name(),
-		CacheKey: m.ModuleCacheKey(),
-		Type:     m.module.typeName,
-		Variant:  m.module.variant.name,
-		PropHash: inputHash.PropertiesHash,
-		Providers: func() []depProviders {
-			result := make([]depProviders, 0, len(deps))
-			for _, d := range deps {
-				dep := d.info()
-				dp := depProviders{
-					Name:    dep.Name(),
-					Type:    dep.typeName,
-					Variant: dep.variant.name,
-				}
-				for _, p := range providerRegistry {
-					if dep.providerInitialValueHashes[p.id] == 0 {
-						continue
-					}
-					dp.Providers = append(dp.Providers,
-						fmt.Sprintf("%s:%x", p.typ, dep.providerInitialValueHashes[p.id]))
-				}
-				result = append(result, dp)
-			}
-			return result
-		}(),
-	}
-	buf, _ := json.Marshal(info)
-	return buf
-}
-
-func (m *baseModuleContext) GetDirectDepWithTag(name string, tag DependencyTag) Module {
+func (m *baseModuleContext) GetDirectDepProxyWithTag(name string, tag DependencyTag) ModuleProxy {
 	var deps []depInfo
 	for _, dep := range m.module.directDeps {
 		if dep.module.Name() == name {
 			if dep.tag == tag {
-				return dep.module.logicModule
+				return ModuleProxy{dep.module}
 			}
 			deps = append(deps, dep)
 		}
@@ -937,15 +778,6 @@ func (m *baseModuleContext) GetDirectDepWithTag(name string, tag DependencyTag) 
 
 	if len(deps) != 0 {
 		panic(fmt.Errorf("Unable to find dependency %q with requested tag %#v. Found: %#v", deps[0].module, tag, deps))
-	}
-
-	return nil
-}
-
-func (m *baseModuleContext) GetDirectDepProxyWithTag(name string, tag DependencyTag) ModuleProxy {
-	module := m.GetDirectDepWithTag(name, tag)
-	if module != nil {
-		return ModuleProxy{module.info()}
 	}
 
 	return ModuleProxy{}
@@ -992,77 +824,12 @@ func (m *baseModuleContext) VisitDirectDepsProxy(visit func(proxy ModuleProxy)) 
 	m.visitingDep = depInfo{}
 }
 
-func (m *baseModuleContext) VisitDirectDepsIf(pred func(Module) bool, visit func(Module)) {
-	defer func() {
-		if r := recover(); r != nil {
-			panic(newPanicErrorf(r, "VisitDirectDepsIf(%s, %s, %s) for dependency %s",
-				m.module, funcName(pred), funcName(visit), m.visitingDep.module))
-		}
-	}()
-
-	m.visitingParent = m.module
-
-	for _, dep := range m.module.directDeps {
-		m.visitingDep = dep
-		if dep.module.logicModule == nil {
-			panic(fmt.Errorf("VisitDirectDepsIf visited module %s that called FreeAfterGenerateBuildActions()", dep.module))
-		}
-		if pred(dep.module.logicModule) {
-			visit(dep.module.logicModule)
+func (m *baseModuleContext) WalkDeps(visit func(child, parent Module) bool) {
+	if m.module.startedGenerateBuildActions {
+		if _, ok := m.module.logicModule.(moduleUsesIncrementalWalkDeps); !ok {
+			panic(fmt.Errorf("WalkDeps called during GenerateBuildActions from a module not marked with ModuleUsesIncrementalWalkDeps"))
 		}
 	}
-
-	m.visitingParent = nil
-	m.visitingDep = depInfo{}
-}
-
-func (m *baseModuleContext) VisitDepsDepthFirst(visit func(Module)) {
-	defer func() {
-		if r := recover(); r != nil {
-			panic(newPanicErrorf(r, "VisitDepsDepthFirst(%s, %s) for dependency %s",
-				m.module, funcName(visit), m.visitingDep.module))
-		}
-	}()
-
-	m.context.walkDeps(m.module, false, nil, func(dep depInfo, parent *moduleInfo) {
-		m.visitingParent = parent
-		m.visitingDep = dep
-		if dep.module.logicModule == nil {
-			panic(fmt.Errorf("VisitDepsDepthFirst visited module %s that called FreeAfterGenerateBuildActions()", dep.module))
-		}
-		visit(dep.module.logicModule)
-	})
-
-	m.visitingParent = nil
-	m.visitingDep = depInfo{}
-}
-
-func (m *baseModuleContext) VisitDepsDepthFirstIf(pred func(Module) bool,
-	visit func(Module)) {
-
-	defer func() {
-		if r := recover(); r != nil {
-			panic(newPanicErrorf(r, "VisitDepsDepthFirstIf(%s, %s, %s) for dependency %s",
-				m.module, funcName(pred), funcName(visit), m.visitingDep.module))
-		}
-	}()
-
-	m.context.walkDeps(m.module, false, nil, func(dep depInfo, parent *moduleInfo) {
-		if pred(dep.module.logicModule) {
-			m.visitingParent = parent
-			m.visitingDep = dep
-			if dep.module.logicModule == nil {
-				panic(fmt.Errorf("VisitDepsDepthFirstIf visited module %s that called FreeAfterGenerateBuildActions()", dep.module))
-			}
-			visit(dep.module.logicModule)
-		}
-	})
-
-	m.visitingParent = nil
-	m.visitingDep = depInfo{}
-}
-
-func (m *baseModuleContext) WalkDeps(visit func(child, parent Module) bool) {
 	m.context.walkDeps(m.module, true, func(dep depInfo, parent *moduleInfo) bool {
 		m.visitingParent = parent
 		m.visitingDep = dep
@@ -1077,6 +844,11 @@ func (m *baseModuleContext) WalkDeps(visit func(child, parent Module) bool) {
 }
 
 func (m *baseModuleContext) WalkDepsProxy(visit func(child, parent ModuleProxy) bool) {
+	if m.module.startedGenerateBuildActions {
+		if _, ok := m.module.logicModule.(moduleUsesIncrementalWalkDeps); !ok {
+			panic(fmt.Errorf("WalkDeps called during GenerateBuildActions from a module not marked with ModuleUsesIncrementalWalkDeps"))
+		}
+	}
 	m.context.walkDeps(m.module, true, func(dep depInfo, parent *moduleInfo) bool {
 		m.visitingParent = parent
 		m.visitingDep = dep
@@ -1087,20 +859,12 @@ func (m *baseModuleContext) WalkDepsProxy(visit func(child, parent ModuleProxy) 
 	m.visitingDep = depInfo{}
 }
 
-func (m *baseModuleContext) PrimaryModule() Module {
-	return m.module.group.modules.firstModule().logicModule
+func (m *baseModuleContext) IsPrimaryModule() bool {
+	return m.module.group.modules.firstModule() == m.module
 }
 
-func (m *baseModuleContext) IsPrimaryModule(module ModuleOrProxy) bool {
-	return m.module.group.modules.firstModule() == module.info()
-}
-
-func (m *baseModuleContext) FinalModule() Module {
-	return m.module.group.modules.lastModule().logicModule
-}
-
-func (m *baseModuleContext) IsFinalModule(module ModuleOrProxy) bool {
-	return m.module.group.modules.lastModule() == module.info()
+func (m *baseModuleContext) IsFinalModule() bool {
+	return m.module.group.modules.lastModule() == m.module
 }
 
 func (m *baseModuleContext) AddNinjaFileDeps(deps ...string) {
@@ -1131,10 +895,6 @@ func (m *moduleContext) ModuleSubDir() string {
 	return m.module.variant.name
 }
 
-func (m *moduleContext) ModuleCacheKey() string {
-	return m.module.ModuleCacheKey()
-}
-
 func (m *moduleContext) Variable(pctx PackageContext, name, value string) {
 	m.scope.ReparentTo(pctx)
 
@@ -1151,7 +911,8 @@ func (m *moduleContext) Rule(pctx PackageContext, name string,
 
 	m.scope.ReparentTo(pctx)
 
-	r, err := m.scope.AddLocalRule(name, &params, argNames...)
+	config := m.baseModuleContext.Config()
+	r, err := m.scope.AddLocalRule(config, name, &params, argNames...)
 	if err != nil {
 		panic(err)
 	}
@@ -1163,6 +924,13 @@ func (m *moduleContext) Rule(pctx PackageContext, name string,
 
 func (m *moduleContext) Build(pctx PackageContext, params BuildParams) {
 	m.scope.ReparentTo(pctx)
+
+	if m.context.captureBuildParams {
+		if m.module.buildParams == nil {
+			m.module.buildParams = &[]BuildParams{}
+		}
+		*m.module.buildParams = append(*m.module.buildParams, params)
+	}
 
 	def, err := parseBuildParams(m.scope, &params, m.ModuleTags())
 	if err != nil {
@@ -1208,6 +976,14 @@ func (m *baseModuleContext) RegisterConfigurableEvaluator(evaluator proptools.Co
 	m.evaluator = evaluator
 }
 
+// Do not capture on-demand variants when the mutators are being
+// run on the variant till the mutator at which it was requested.
+// This ensures that there are no dups.
+// The final stage of GenerateBuildActions will add it to the context.
+func (m *baseModuleContext) CaptureModuleForTests() bool {
+	return !m.module.createdOnDemand
+}
+
 //
 // MutatorContext
 //
@@ -1232,7 +1008,7 @@ type BottomUpMutatorContext interface {
 	// pass, but will be ordered correctly for all future mutator passes.
 	//
 	// This method will pause until the new dependencies have had the current mutator called on them.
-	AddDependency(module Module, tag DependencyTag, name ...string) []Module
+	AddDependency(module Module, tag DependencyTag, name ...string) []ModuleProxy
 
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
@@ -1249,7 +1025,7 @@ type BottomUpMutatorContext interface {
 	//
 	//
 	// This method will pause until the new dependencies have had the current mutator called on them.
-	AddVariationDependencies([]Variation, DependencyTag, ...string) []Module
+	AddVariationDependencies([]Variation, DependencyTag, ...string) []ModuleProxy
 
 	// AddReverseVariationDependency adds a dependency from the named module to the current
 	// module. The given variations will be added to the current module's varations, and then the
@@ -1273,7 +1049,7 @@ type BottomUpMutatorContext interface {
 	//
 	//
 	// This method will pause until the new dependencies have had the current mutator called on them.
-	AddFarVariationDependencies([]Variation, DependencyTag, ...string) []Module
+	AddFarVariationDependencies([]Variation, DependencyTag, ...string) []ModuleProxy
 
 	// ReplaceDependencies finds all the variants of the module with the specified name, then
 	// replaces all dependencies onto those variants with the current variant of this module.
@@ -1286,7 +1062,7 @@ type BottomUpMutatorContext interface {
 	// as long as the supplied predicate returns true.
 	// Replacements don't take effect until after the mutator pass is finished.  May only
 	// be called by mutators that were marked with UsesReplaceDependencies during registration.
-	ReplaceDependenciesIf(string, ReplaceDependencyPredicate)
+	ReplaceDependenciesIf(string, ReplaceDependencyPredicate, bool)
 
 	// Rename all variants of a module.  The new name is not visible to calls to ModuleName,
 	// AddDependency or OtherModuleName until after this mutator pass is complete.  May only be called
@@ -1346,19 +1122,31 @@ func (mctx *mutatorContext) Module() Module {
 	return mctx.module.logicModule
 }
 
-func (mctx *mutatorContext) AddDependency(module Module, tag DependencyTag, deps ...string) []Module {
-	depInfos := make([]Module, 0, len(deps))
+func (mctx *mutatorContext) AddDependency(module Module, tag DependencyTag, deps ...string) []ModuleProxy {
+	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
 		modInfo := module.info()
-		depInfo, errs := mctx.context.addVariationDependency(modInfo, mctx.mutator, mctx.config, nil, tag, dep, false)
+		di, errs := mctx.context.addVariationDependency(modInfo, mctx.mutator, mctx.config, nil, tag, dep, false)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
-		if !mctx.pause(depInfo) {
+		if !mctx.pause(di) {
 			// Pausing not supported by this mutator, new dependencies can't be returned.
-			depInfo = nil
+			di = nil
 		}
-		depInfos = append(depInfos, maybeLogicModule(depInfo))
+		finalDepInfo := di
+		if di != nil && di.createdOnDemand {
+			modInfo.directDeps = append(modInfo.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
+			modInfo.newOnDemandReverseDeps = append(modInfo.newOnDemandReverseDeps, reverseDep{
+				module: modInfo,
+				dep: depInfo{
+					di.createdOnDemandReplaceWith,
+					tag,
+				},
+			})
+			finalDepInfo = di.createdOnDemandReplaceWith
+		}
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
@@ -1397,7 +1185,7 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
 		return
 	}
 
-	found, newVariant, errs := mctx.context.findVariant(mctx.config, mctx.module, tag, possibleDeps, variations, false, true)
+	found, newVariant, errs := mctx.context.findVariant(mctx.config, mctx.module, tag, possibleDeps, variations, false, true, -1)
 	if errs != nil {
 		mctx.errs = append(mctx.errs, errs...)
 		return
@@ -1419,6 +1207,14 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
 		return
 	}
 
+	if found != nil && found.createdOnDemand {
+		// Technically, the dependency should not be blocked on the reverse dep,
+		// but using pause made it easier to queue the on-demand variants, and
+		// have a resolved `createdOnDemandReplaceWith` pointer.
+		mctx.pause(found)
+		found = found.createdOnDemandReplaceWith
+	}
+
 	mctx.reverseDeps = append(mctx.reverseDeps, reverseDep{
 		found,
 		depInfo{mctx.module, tag},
@@ -1426,55 +1222,79 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
 }
 
 func (mctx *mutatorContext) AddVariationDependencies(variations []Variation, tag DependencyTag,
-	deps ...string) []Module {
+	deps ...string) []ModuleProxy {
 
-	depInfos := make([]Module, 0, len(deps))
+	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
-		depInfo, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, false)
+		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, false)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
-		if !mctx.pause(depInfo) {
+		if !mctx.pause(di) {
 			// Pausing not supported by this mutator, new dependencies can't be returned.
-			depInfo = nil
+			di = nil
 		}
-		depInfos = append(depInfos, maybeLogicModule(depInfo))
+		finalDepInfo := di
+		if di != nil && di.createdOnDemand {
+			mctx.module.directDeps = append(mctx.module.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
+			mctx.module.newOnDemandReverseDeps = append(mctx.module.newOnDemandReverseDeps, reverseDep{
+				module: mctx.module,
+				dep: depInfo{
+					di.createdOnDemandReplaceWith,
+					tag,
+				},
+			})
+			finalDepInfo = di.createdOnDemandReplaceWith
+		}
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
 
 func (mctx *mutatorContext) AddFarVariationDependencies(variations []Variation, tag DependencyTag,
-	deps ...string) []Module {
+	deps ...string) []ModuleProxy {
 
-	depInfos := make([]Module, 0, len(deps))
+	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
-		depInfo, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, true)
+		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, true)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
-		if !mctx.pause(depInfo) {
+		if !mctx.pause(di) {
 			// Pausing not supported by this mutator, new dependencies can't be returned.
-			depInfo = nil
+			di = nil
 		}
-		depInfos = append(depInfos, maybeLogicModule(depInfo))
+		finalDepInfo := di
+		if di != nil && di.createdOnDemand {
+			mctx.module.directDeps = append(mctx.module.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
+			mctx.module.newOnDemandReverseDeps = append(mctx.module.newOnDemandReverseDeps, reverseDep{
+				module: mctx.module,
+				dep: depInfo{
+					di.createdOnDemandReplaceWith,
+					tag,
+				},
+			})
+			finalDepInfo = di.createdOnDemandReplaceWith
+		}
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
 }
 
 func (mctx *mutatorContext) ReplaceDependencies(name string) {
-	mctx.ReplaceDependenciesIf(name, nil)
+	mctx.ReplaceDependenciesIf(name, nil, false)
 }
 
 type ReplaceDependencyPredicate func(from Module, tag DependencyTag, to Module) bool
 
-func (mctx *mutatorContext) ReplaceDependenciesIf(name string, predicate ReplaceDependencyPredicate) {
+func (mctx *mutatorContext) ReplaceDependenciesIf(name string, predicate ReplaceDependencyPredicate, allowMissing bool) {
 	if !mctx.mutator.usesReplaceDependencies {
 		panic(fmt.Errorf("method ReplaceDependenciesIf called from mutator that was not marked UsesReplaceDependencies"))
 	}
 
 	targets := mctx.context.moduleVariantsThatDependOn(name, mctx.module)
 
-	if len(targets) == 0 {
+	if len(targets) == 0 && !allowMissing {
 		panic(fmt.Errorf("ReplaceDependenciesIf could not find variant of %s that depends on %s variant %s",
 			name,
 			mctx.module.group.name,
@@ -1543,6 +1363,10 @@ type SimpleName struct {
 }
 
 func (s *SimpleName) Name() string {
+	return s.Properties.Name
+}
+
+func (s *SimpleName) BaseModuleName() string {
 	return s.Properties.Name
 }
 
@@ -1713,12 +1537,4 @@ func CheckBlueprintSyntax(moduleFactories map[string]ModuleFactory, filename str
 	}
 
 	return errs
-}
-
-func maybeLogicModule(module *moduleInfo) Module {
-	if module != nil {
-		return module.logicModule
-	} else {
-		return nil
-	}
 }

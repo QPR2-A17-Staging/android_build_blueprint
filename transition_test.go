@@ -68,6 +68,56 @@ func testTransitionAllowMissingDeps(bp string) (*Context, []error) {
 	})
 }
 
+func TestTransitionStaleStatePartialAnalysis(t *testing.T) {
+	// This test reproduces a scenario where a module is activated mid-build due to partial analysis.
+	// The rerun of mutators on the newly activated module triggers addRequiredVariation on
+	// a dependency that has already finished the mutator. This sets a stale
+	// currentTransitionMutator that would normally cause a panic in the next
+	// transition mutator's rerun.
+	bp := `
+		transition_module {
+			name: "A",
+		}
+		transition_module {
+			name: "B",
+			deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+		}
+	`
+	ctx := newContext()
+	ctx.MockFileSystem(map[string][]byte{
+		"Android.bp": []byte(bp),
+	})
+
+	ctx.RegisterModuleType("transition_module", newTransitionModule)
+
+	// Register a marker mutator and mark it as PrePartial to enable partial analysis.
+	ctx.RegisterBottomUpMutator("pre_partial", func(mctx BottomUpMutatorContext) {}).PrePartial()
+	ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+	// Register multiple transition mutators.
+	ctx.RegisterTransitionMutator("transition1", transitionTestMutator{})
+	ctx.RegisterTransitionMutator("transition2", transitionTestMutator{})
+
+	// Register a mutator that runs after transition2 to activate B.
+	ctx.RegisterBottomUpMutator("trigger_activation", func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "A" {
+			// Add a dependency on the passive module B.
+			// This triggers activation of B and rerun of all mutators on it.
+			mctx.AddDependency(mctx.Module(), nil, "B")
+		}
+	})
+	ctx.partialAnalysisTargets = []string{"A"}
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+
+	_, errs = ctx.ResolveDependencies(nil)
+	assertNoErrors(t, errs)
+}
+
 func assertNoErrors(t *testing.T, errs []error) {
 	t.Helper()
 	if len(errs) > 0 {
@@ -490,6 +540,79 @@ available variants:
 	}
 }
 
+func TestOnDemandVariant_MatchesAny(t *testing.T) {
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "A",
+			split: ["a"],
+			post_transition_deps: ["B:any_variation"],
+		}
+
+		transition_module {
+			name: "B",
+			split_any: true,
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	bGroup := ctx.moduleGroupFromName("B", nil)
+	found := false
+	for _, m := range bGroup.modules {
+		if m.variant.variations.get("transition") == "any_variation" {
+			found = true
+			if m.logicModule.(*transitionModule).properties.Mutated != "any_variation" {
+				t.Errorf("expected mutated property to be \"any_variation\", got %q", m.logicModule.(*transitionModule).properties.Mutated)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected variant \"any_variation\" to be created for module \"B\"")
+	}
+}
+
+func TestOnDemandVariant_PreserveTransitionInfo_Chained(t *testing.T) {
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "A",
+			split: ["a"],
+			outgoing_payload: "payload_A",
+			post_transition_deps: ["B"],
+		}
+
+		transition_module {
+			name: "B",
+			split_any: true,
+			incoming: "variant_B",
+			outgoing_payload: "payload_B",
+			post_transition_deps: ["C"],
+		}
+
+		transition_module {
+			name: "C",
+			split_any: true,
+			incoming: "variant_C",
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	cGroup := ctx.moduleGroupFromName("C", nil)
+	found := false
+	for _, m := range cGroup.modules {
+		if m.variant.variations.get("transition") == "variant_C" {
+			found = true
+			if m.logicModule.(*transitionModule).properties.Mutated != "variant_C" {
+				t.Errorf("expected mutated property to be \"variant_C\", got %q", m.logicModule.(*transitionModule).properties.Mutated)
+			}
+			if m.logicModule.(*transitionModule).properties.Mutated_payload != "payload_B" {
+				t.Errorf("expected mutated_payload to be \"payload_B\", got %q", m.logicModule.(*transitionModule).properties.Mutated_payload)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected variant \"variant_C\" to be created for module \"C\"")
+	}
+}
+
 func TestIsAddingDependency(t *testing.T) {
 	ctx, errs := testTransition(`
 		transition_module {
@@ -521,27 +644,502 @@ func TestIsAddingDependency(t *testing.T) {
 	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "b1"), "C(c2)")
 }
 
-type transitionTestMutator struct{}
+// Create an on demand variant of a leaf node (no dependencies of its own)
+// The transition mutator will split `C` into `C(a1)`
+// In a subsequent mutator, `B` and `B_other` will request `C(b1)`.
+func TestOnDemandDependendcyVariantLeafNode(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["a1"],
+			post_transition_deps: ["C"],
+		}
 
-func (transitionTestMutator) TransitionInfoFromVariation(s string) TransitionInfo {
-	return testTransitionInfo(s)
+		transition_module {
+			name: "B",
+			split: ["b1"],
+			post_transition_deps: ["C"],
+		}
+		transition_module {
+			name: "B_other",
+			split: ["b1"],
+			post_transition_deps: ["C"],
+		}
+
+		transition_module {
+			name: "C",
+			split: ["a1"],
+			split_on_demand: ["b1", "d1"], // b1 has a rdep, d1 does not.
+		}
+	`,
+		false,
+		func(ctx *Context) {
+			// Add a mutator that runs after transition mutator, and mutates the properties of transition_module.
+			ctx.RegisterBottomUpMutator("post_transition_bottom_up", func(mctx BottomUpMutatorContext) {
+				if m, ok := mctx.Module().(*transitionModule); ok {
+					m.properties.Mutated += "_post_transition_bottom_up"
+				}
+			})
+		})
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"a1"})
+	checkTransitionVariants(t, ctx, "B", []string{"b1"})
+	checkTransitionVariants(t, ctx, "B_other", []string{"b1"})
+	checkTransitionVariants(t, ctx, "C", []string{"a1", "b1"}) // d1 is not created
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "A", "a1"), "C(a1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "b1"), "C(b1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B_other", "b1"), "C(b1)")
+
+	// check that the on demand variant has been mutated.
+	checkTransitionMutate(t, getTransitionModule(ctx, "C", "a1"), "a1_post_transition_bottom_up")
+	checkTransitionMutate(t, getTransitionModule(ctx, "C", "b1"), "b1_post_transition_bottom_up")
 }
 
-type testTransitionInfo string
+// Test on demand variant creation for non leaf nodes.
+// For B(2), the following deps will be created on demand
+// - C(2), direct dep
+// - C_dep_pre_transition(2), transitive dep
+// - C_dep_post_transition(2), transitive dep
+
+// C_dep_pre_transition_to_1(2) will *not* be created since its incoming_transition is set to 1
+func TestOnDemandDependencyVariantTransitiveDeps(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "A",
+			split: ["1"],
+			post_transition_deps: ["C"],
+		}
+		transition_module {
+			name: "B",
+			split: ["2"],
+			post_transition_deps: ["C"],
+		}
+		transition_module {
+			name: "B_other",
+			split: ["2"],
+			post_transition_deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+			deps: [
+			    // For transition variation '2', On-demand variant to On-demand variant.
+			    "C_dep_pre_transition",
+			    // For transition variation '2', On-demand variant to existing split variant.
+			    "C_dep_pre_transition_to_1",
+			],
+			post_transition_deps: [
+			    "C_dep_post_transition",
+			],
+		}
+		transition_module {
+			name: "C_dep_pre_transition",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+		transition_module {
+			name: "C_dep_pre_transition_to_1",
+			split: ["1"], // A, B, B_other will all got this variant in its transitive closure.
+			incoming: "1",
+		}
+		transition_module {
+			name: "C_dep_post_transition",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"1"})
+	checkTransitionVariants(t, ctx, "B", []string{"2"})
+	checkTransitionVariants(t, ctx, "B_other", []string{"2"})
+	checkTransitionVariants(t, ctx, "C", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "C_dep_pre_transition", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "C_dep_pre_transition_to_1", []string{"1"})
+	checkTransitionVariants(t, ctx, "C_dep_post_transition", []string{"1", "2"})
+
+	// check deps of on demand variants.
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "1"), "C_dep_pre_transition(1)", "C_dep_pre_transition_to_1(1)", "C_dep_post_transition(1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2"), "C_dep_pre_transition(2)", "C_dep_pre_transition_to_1(1)", "C_dep_post_transition(2)")
+
+	// check that the transitive on demand variant has been mutated.
+	checkTransitionMutate(t, getTransitionModule(ctx, "C_dep_pre_transition", "1"), "1")
+	checkTransitionMutate(t, getTransitionModule(ctx, "C_dep_pre_transition", "2"), "2")
+	checkTransitionMutate(t, getTransitionModule(ctx, "C_dep_pre_transition_to_1", "1"), "1")
+	checkTransitionMutate(t, getTransitionModule(ctx, "C_dep_post_transition", "1"), "1")
+	checkTransitionMutate(t, getTransitionModule(ctx, "C_dep_post_transition", "2"), "2")
+}
+
+func TestOnDemandDependencyVariantTransitiveDepsOutgoingTransition(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransition(`
+		transition_module {
+			name: "B",
+			split: ["2"],
+			post_transition_deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+			deps: [
+			    "C_dep_pre_transition",
+			],
+			outgoing: "1",
+		}
+		transition_module {
+			name: "C_dep_pre_transition",
+		}
+	`)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "B", []string{"2"})
+	checkTransitionVariants(t, ctx, "C", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "C_dep_pre_transition", []string{"", "1"})
+
+	// check deps of on demand variants.
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "1"), "C_dep_pre_transition(1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2"), "C_dep_pre_transition(1)")
+}
+
+type transitionTestMutatorPanicInMutate struct {
+	transitionTestMutator
+}
+
+func (transitionTestMutatorPanicInMutate) Mutate(ctx BottomUpMutatorContext, variation TransitionInfo) {
+	if ctx.ModuleName() == "D" && ctx.moduleInfo().createdOnDemand && variation.Variation() != "1" {
+		panic(fmt.Errorf("Should not reach here %v. Found %s as the variation during Mutate.", ctx.Module(), variation))
+	}
+}
+
+// Create an on demand variant with multiple transitions.
+func TestOnDemandDependendcyVariantMultipleTransitions(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1"],
+		}
+		transition_module {
+			name: "B",
+			split: ["2"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+		transition_module {
+			name: "D",
+			split: ["2"], // 2 is the primary variant
+			split_on_demand: ["1"], // 1 is additional supported variant
+			incoming: "1", // Override the transition request of rdeps.
+		}
+	`,
+		false,
+		func(ctx *Context) {
+			// Add a second transition.
+			ctx.RegisterTransitionMutator("transition2", transitionTestMutatorPanicInMutate{})
+			// Deps mutator that runs after the two transitions.
+			ctx.RegisterBottomUpMutator("post_transition_bottom_up", func(mctx BottomUpMutatorContext) {
+				if mctx.ModuleName() == "A" || mctx.ModuleName() == "B" {
+					mctx.AddDependency(mctx.Module(), nil, "C")
+				}
+				if mctx.ModuleName() == "C" {
+					mctx.AddDependency(mctx.Module(), nil, "D")
+				}
+			})
+		})
+	assertNoErrors(t, errs)
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "A", "1_1"), "C(1_1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "2_2"), "C(2_2)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "1_1"), "D(1_1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2_2"), "D(1_1)") // via incoming.
+}
+
+// Check Bottom-up visit in mutator group for on demand variants.
+// e.g. For a mutator group M=[m0,m1,m2], if an on-demand variant is created at m1,
+// m1 of rdep must pause till the mutators have been run on the on-demand variant
+// till m2.
+func TestOnDemandDependencyVariantFromCoalesedMutatorGroup(t *testing.T) {
+	t.Parallel()
+	_, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["a1"],
+		}
+
+		transition_module {
+			name: "B",
+			split: ["b1"],
+		}
+		transition_module {
+			name: "C",
+			split: ["a1"],
+			split_on_demand: ["b1", "d1"], // b1 has a rdep, d1 does not.
+		}
+	`,
+		false,
+		func(ctx *Context) {
+			// Add a mutator that runs after transition mutator and
+			// uses AddDependency to create an on-demand variant from B->C
+			ctx.RegisterBottomUpMutator("post_transition_bottom_up", func(mctx BottomUpMutatorContext) {
+				if mctx.ModuleName() == "B" {
+					mctx.AddDependency(mctx.Module(), nil, "C")
+					ctx.VisitDirectDeps(mctx.Module(), func(child Module) {
+						c, _ := child.(*transitionModule)
+						if c.properties.Mutated != "b1_post_transition_bottom_up" {
+							mctx.ModuleErrorf("Incorrect mutator visit order in module group: rdep %s visited before mutator group completion for on-demand dep %s\n", mctx.Module().Name(), child.Name())
+						}
+					})
+				}
+			})
+			// Add a mutator that will be coalesced with the previous mutator.
+			// Check that all the mutators have been run on C before B.
+			ctx.RegisterBottomUpMutator("uses_add_dep_from_previous_mutator", func(mctx BottomUpMutatorContext) {
+				if m, ok := mctx.Module().(*transitionModule); ok {
+					m.properties.Mutated += "_post_transition_bottom_up"
+				}
+			})
+
+		})
+	assertNoErrors(t, errs)
+}
+
+// When running the completed mutators on the on-demand variants, the mutator group
+// order must be respected.
+// e.g.
+// For the mutator groups [m0], [m1], [m2, m3]
+// on demand dep A -> B
+// When running m0 on A, A should only have access to B's providers at the end of m0.
+func TestNoPreviewOfFutureStateOfOnDemandVariants(t *testing.T) {
+	t.Parallel()
+	bp := `
+		transition_module {
+			name: "A",
+			split: ["2"],
+			post_transition_deps: ["B"],
+		}
+		transition_module {
+			name: "B",
+			split: ["1"],
+			split_on_demand: ["2"],
+			deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`
+	ctx := newContext()
+	ctx.MockFileSystem(map[string][]byte{
+		"Android.bp": []byte(bp),
+	})
+	ctx.RegisterBottomUpMutator("deps", depsMutator)
+	ctx.RegisterBottomUpMutator("pre_transition_bottom_up", func(mctx BottomUpMutatorContext) {
+		ctx.VisitDirectDeps(mctx.Module(), func(child Module) {
+			// This should be an error for normal and on-demand variants,
+			// since this provider is set in a future mutator.
+			_, _ = OtherModuleProvider(mctx, child, providerTestMutatorInfoProvider)
+		})
+	})
+	ctx.RegisterTransitionMutator("transition", transitionTestMutator{}).NeverFar()
+	ctx.RegisterBottomUpMutator("provider_mutator", func(mctx BottomUpMutatorContext) {
+		if t, ok := mctx.Module().(*transitionModule); ok {
+			SetProvider(mctx, providerTestMutatorInfoProvider, &providerTestMutatorInfo{
+				Values: []string{t.properties.Mutated},
+			})
+		}
+	})
+	ctx.RegisterBottomUpMutator("post_transition_deps", postTransitionDepsMutator).UsesReverseDependencies()
+	ctx.RegisterModuleType("transition_module", newTransitionModule)
+
+	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
+	assertNoErrors(t, errs)
+	_, errs = ctx.ResolveDependencies(nil)
+	assertOneErrorMatches(t, errs, `Can't get value of provider \*blueprint.providerTestMutatorInfo before mutator provider_mutator finished`)
+}
+
+// A2 is a normal variant, and adds a reverse dep to B2 (on-demand variant)
+func TestReverseDependencyToOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		// A_other is same as A, but exists to check that we do not create dup on-demand variants of B
+		transition_module {
+			name: "A_other",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+
+
+		transition_module {
+			name: "B",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`,
+		false,
+		nil,
+	)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "B", []string{"1", "2"})
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "1"), "A(1)", "A_other(1)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "2"), "A(2)", "A_other(2)")
+}
+
+// A2 is a normal variant, and adds a reverse dep to B2 (on-demand variant)
+// B2 itself adds a reverse dep to C2 (another on-demand variant)
+func TestReverseDependencyFromOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	ctx, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		transition_module {
+			name: "A_other",
+			split: ["1", "2"],
+			post_transition_reverse_deps: ["B"],
+		}
+		transition_module {
+			name: "B",
+			split: ["1"],
+			split_on_demand: ["2"],
+			post_transition_reverse_deps: ["C"],
+		}
+		transition_module {
+			name: "C",
+			split: ["1"],
+			split_on_demand: ["2"],
+		}
+	`,
+		false,
+		nil,
+	)
+	assertNoErrors(t, errs)
+
+	checkTransitionVariants(t, ctx, "A", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "B", []string{"1", "2"})
+	checkTransitionVariants(t, ctx, "C", []string{"1", "2"})
+
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "B", "2"), "A(2)", "A_other(2)")
+	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "2"), "B(2)")
+}
+
+// Check that providers of on-demand variant is accessible in the same mutator pass.
+// The dependency graph of interest is
+//
+// A1 (normal)            A_other1(normal)
+//
+//	|                         |
+//	|                         |
+//	v                         |
+//
+// B1 (on-demand) <--------------
+func TestAccessProviderFromOnDemandVariant(t *testing.T) {
+	t.Parallel()
+	_, errs := testTransitionCommon(`
+		transition_module {
+			name: "A",
+			split: ["1"],
+		}
+		transition_module {
+			name: "A_other",
+			split: ["1"],
+		}
+		transition_module {
+			name: "B",
+			split: ["2"],
+			split_on_demand: ["1"],
+		}
+	`,
+		false,
+		func(ctx *Context) {
+			ctx.RegisterBottomUpMutator("provider_mutator", func(mctx BottomUpMutatorContext) {
+				if t, ok := mctx.Module().(*transitionModule); ok {
+					SetProvider(mctx, providerTestMutatorInfoProvider, &providerTestMutatorInfo{
+						Values: []string{t.properties.Mutated},
+					})
+				}
+			})
+			ctx.RegisterBottomUpMutator("add_dep_mutator", func(mctx BottomUpMutatorContext) {
+				if mctx.ModuleName() == "A" || mctx.ModuleName() == "A_other" {
+					deps := mctx.AddDependency(mctx.Module(), nil, "B")
+					if len(deps) != 1 {
+						mctx.ModuleErrorf("expected 1 dep, got %d", len(deps))
+					}
+					val, ok := mctx.OtherModuleProvider(deps[0], providerTestMutatorInfoProvider)
+					if !ok {
+						mctx.ModuleErrorf("provider not found on on-demand variant")
+						return
+					}
+					if val.(*providerTestMutatorInfo).Values[0] != "1" {
+						mctx.ModuleErrorf("expected provider value \"1\", got %q", val.(*providerTestMutatorInfo).Values[0])
+					}
+				}
+			})
+		})
+	assertNoErrors(t, errs)
+}
+
+type transitionTestMutator struct{}
+
+func (transitionTestMutator) TransitionInfoFromVariation(s string) (TransitionInfo, error) {
+	return testTransitionInfo{variation: s}, nil
+}
+
+type testTransitionInfo struct {
+	variation  string
+	matchesAny bool
+	payload    string
+}
 
 func (t testTransitionInfo) Variation() string {
-	return string(t)
+	return t.variation
+}
+
+func (t testTransitionInfo) MatchesAny() bool {
+	return t.matchesAny
 }
 
 func (transitionTestMutator) Split(ctx BaseModuleContext) []TransitionInfo {
 	if split := ctx.Module().(*transitionModule).properties.Split; len(split) > 0 {
 		var transitionInfos []TransitionInfo
 		for _, s := range split {
-			transitionInfos = append(transitionInfos, testTransitionInfo(s))
+			transitionInfos = append(transitionInfos, testTransitionInfo{variation: s})
 		}
 		return transitionInfos
 	}
-	return []TransitionInfo{testTransitionInfo("")}
+	return []TransitionInfo{testTransitionInfo{variation: ""}}
+}
+
+func (transitionTestMutator) SplitOnDemand(ctx BaseModuleContext) []TransitionInfo {
+	var transitionInfos []TransitionInfo
+	if split := ctx.Module().(*transitionModule).properties.Split_on_demand; len(split) > 0 {
+		for _, s := range split {
+			transitionInfos = append(transitionInfos, testTransitionInfo{variation: s})
+		}
+	}
+	if ctx.Module().(*transitionModule).properties.Split_any {
+		transitionInfos = append(transitionInfos, testTransitionInfo{matchesAny: true})
+	}
+	return transitionInfos
 }
 
 func (transitionTestMutator) OutgoingTransition(ctx OutgoingTransitionContext, sourceVariation TransitionInfo) TransitionInfo {
@@ -549,7 +1147,10 @@ func (transitionTestMutator) OutgoingTransition(ctx OutgoingTransitionContext, s
 		ctx.ModuleErrorf("Error: %s", *err)
 	}
 	if outgoing := ctx.Module().(*transitionModule).properties.Outgoing; outgoing != nil {
-		return testTransitionInfo(*outgoing)
+		return testTransitionInfo{variation: *outgoing}
+	}
+	if payload := ctx.Module().(*transitionModule).properties.Outgoing_payload; payload != nil {
+		return testTransitionInfo{variation: sourceVariation.Variation(), payload: *payload}
 	}
 	return sourceVariation
 }
@@ -560,11 +1161,11 @@ func (transitionTestMutator) IncomingTransition(ctx IncomingTransitionContext, i
 	}
 	if ctx.IsAddingDependency() {
 		if incoming := ctx.Module().(*transitionModule).properties.Post_transition_incoming; incoming != nil {
-			return testTransitionInfo(*incoming)
+			return testTransitionInfo{variation: *incoming, payload: incomingVariation.(testTransitionInfo).payload}
 		}
 	}
 	if incoming := ctx.Module().(*transitionModule).properties.Incoming; incoming != nil {
-		return testTransitionInfo(*incoming)
+		return testTransitionInfo{variation: *incoming, payload: incomingVariation.(testTransitionInfo).payload}
 	}
 	return incomingVariation
 }
@@ -572,6 +1173,9 @@ func (transitionTestMutator) IncomingTransition(ctx IncomingTransitionContext, i
 func (transitionTestMutator) Mutate(ctx BottomUpMutatorContext, variation TransitionInfo) {
 	if variation != nil {
 		ctx.Module().(*transitionModule).properties.Mutated = variation.Variation()
+		if payload := variation.(testTransitionInfo).payload; payload != "" {
+			ctx.Module().(*transitionModule).properties.Mutated_payload = payload
+		}
 	}
 }
 
@@ -585,13 +1189,17 @@ type transitionModule struct {
 		Post_transition_reverse_deps           []string
 		Post_transition_reverse_variation_deps []string
 		Split                                  []string
+		Split_on_demand                        []string
+		Split_any                              bool
 		Outgoing                               *string
+		Outgoing_payload                       *string
 		Incoming                               *string
 		Post_transition_incoming               *string
 		Outgoing_transition_error              *string
 		Incoming_transition_error              *string
 
-		Mutated string `blueprint:"mutated"`
+		Mutated         string `blueprint:"mutated"`
+		Mutated_payload string `blueprint:"mutated"`
 	}
 }
 

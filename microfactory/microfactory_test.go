@@ -20,15 +20,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"testing"
-	"time"
 )
+
+const mockGoVersion = "go1.22"
 
 func TestSimplePackagePathMap(t *testing.T) {
 	t.Parallel()
 
-	pkgMap := pkgPathMappingVar{&Config{}}
+	pkgMap := pkgPathMappingVar{&Config{GoVersion: mockGoVersion}}
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	flags.Var(&pkgMap, "m", "")
 	err := flags.Parse([]string{
@@ -73,7 +73,7 @@ func TestSimplePackagePathMap(t *testing.T) {
 func TestBadPackagePathMap(t *testing.T) {
 	t.Parallel()
 
-	pkgMap := pkgPathMappingVar{&Config{}}
+	pkgMap := pkgPathMappingVar{&Config{GoVersion: mockGoVersion}}
 	if _, _, err := pkgMap.Path("testing"); err == nil {
 		t.Error("Expected error if no maps are specified")
 	}
@@ -93,254 +93,257 @@ func TestBadPackagePathMap(t *testing.T) {
 	}
 }
 
-// TestSingleBuild ensures that just a basic build works.
-func TestSingleBuild(t *testing.T) {
-	t.Parallel()
+// TODO(b/500743972): Go 1.25 doesn't ship with a precompiled stdlib anymore, which these
+// tests relied on. We run them with the host go toolchain on CI.
+//
+// // TestSingleBuild ensures that just a basic build works.
+// func TestSingleBuild(t *testing.T) {
+// 	t.Parallel()
 
-	setupDir(t, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		// The output binary
-		out := filepath.Join(dir, "out", "test")
+// 	setupDir(t, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		// The output binary
+// 		out := filepath.Join(dir, "out", "test")
 
-		pkg := loadPkg()
+// 		pkg := loadPkg()
 
-		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-			t.Fatal("Got error when compiling:", err)
-		}
+// 		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 			t.Fatal("Got error when compiling:", err)
+// 		}
 
-		if err := pkg.Link(config, out); err != nil {
-			t.Fatal("Got error when linking:", err)
-		}
+// 		if err := pkg.Link(config, out); err != nil {
+// 			t.Fatal("Got error when linking:", err)
+// 		}
 
-		if _, err := os.Stat(out); err != nil {
-			t.Error("Cannot stat output:", err)
-		}
-	})
-}
+// 		if _, err := os.Stat(out); err != nil {
+// 			t.Error("Cannot stat output:", err)
+// 		}
+// 	})
+// }
 
-// testBuildAgain triggers two builds, running the modify function in between
-// each build. It verifies that the second build did or did not actually need
-// to rebuild anything based on the shouldRebuild argument.
-func testBuildAgain(t *testing.T,
-	shouldRecompile, shouldRelink bool,
-	modify func(config *Config, dir string, loadPkg loadPkgFunc),
-	after func(pkg *GoPackage)) {
+// // testBuildAgain triggers two builds, running the modify function in between
+// // each build. It verifies that the second build did or did not actually need
+// // to rebuild anything based on the shouldRebuild argument.
+// func testBuildAgain(t *testing.T,
+// 	shouldRecompile, shouldRelink bool,
+// 	modify func(config *Config, dir string, loadPkg loadPkgFunc),
+// 	after func(pkg *GoPackage)) {
 
-	t.Parallel()
+// 	t.Parallel()
 
-	setupDir(t, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		// The output binary
-		out := filepath.Join(dir, "out", "test")
+// 	setupDir(t, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		// The output binary
+// 		out := filepath.Join(dir, "out", "test")
 
-		pkg := loadPkg()
+// 		pkg := loadPkg()
 
-		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-			t.Fatal("Got error when compiling:", err)
-		}
+// 		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 			t.Fatal("Got error when compiling:", err)
+// 		}
 
-		if err := pkg.Link(config, out); err != nil {
-			t.Fatal("Got error when linking:", err)
-		}
+// 		if err := pkg.Link(config, out); err != nil {
+// 			t.Fatal("Got error when linking:", err)
+// 		}
 
-		var firstTime time.Time
-		if stat, err := os.Stat(out); err == nil {
-			firstTime = stat.ModTime()
-		} else {
-			t.Fatal("Failed to stat output file:", err)
-		}
+// 		var firstTime time.Time
+// 		if stat, err := os.Stat(out); err == nil {
+// 			firstTime = stat.ModTime()
+// 		} else {
+// 			t.Fatal("Failed to stat output file:", err)
+// 		}
 
-		// mtime on HFS+ (the filesystem on darwin) are stored with 1
-		// second granularity, so the timestamp checks will fail unless
-		// we wait at least a second. Sleeping 1.1s to be safe.
-		if runtime.GOOS == "darwin" {
-			time.Sleep(1100 * time.Millisecond)
-		}
+// 		// mtime on HFS+ (the filesystem on darwin) are stored with 1
+// 		// second granularity, so the timestamp checks will fail unless
+// 		// we wait at least a second. Sleeping 1.1s to be safe.
+// 		if runtime.GOOS == "darwin" {
+// 			time.Sleep(1100 * time.Millisecond)
+// 		}
 
-		modify(config, dir, loadPkg)
+// 		modify(config, dir, loadPkg)
 
-		pkg = loadPkg()
+// 		pkg = loadPkg()
 
-		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-			t.Fatal("Got error when compiling:", err)
-		}
-		if shouldRecompile {
-			if !pkg.rebuilt {
-				t.Fatal("Package should have recompiled, but was not recompiled.")
-			}
-		} else {
-			if pkg.rebuilt {
-				t.Fatal("Package should not have needed to be recompiled, but was recompiled.")
-			}
-		}
+// 		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 			t.Fatal("Got error when compiling:", err)
+// 		}
+// 		if shouldRecompile {
+// 			if !pkg.rebuilt {
+// 				t.Fatal("Package should have recompiled, but was not recompiled.")
+// 			}
+// 		} else {
+// 			if pkg.rebuilt {
+// 				t.Fatal("Package should not have needed to be recompiled, but was recompiled.")
+// 			}
+// 		}
 
-		if err := pkg.Link(config, out); err != nil {
-			t.Fatal("Got error while linking:", err)
-		}
-		if shouldRelink {
-			if !pkg.rebuilt {
-				t.Error("Package should have relinked, but was not relinked.")
-			}
-		} else {
-			if pkg.rebuilt {
-				t.Error("Package should not have needed to be relinked, but was relinked.")
-			}
-		}
+// 		if err := pkg.Link(config, out); err != nil {
+// 			t.Fatal("Got error while linking:", err)
+// 		}
+// 		if shouldRelink {
+// 			if !pkg.rebuilt {
+// 				t.Error("Package should have relinked, but was not relinked.")
+// 			}
+// 		} else {
+// 			if pkg.rebuilt {
+// 				t.Error("Package should not have needed to be relinked, but was relinked.")
+// 			}
+// 		}
 
-		if stat, err := os.Stat(out); err == nil {
-			if shouldRelink {
-				if stat.ModTime() == firstTime {
-					t.Error("Output timestamp should be different, but both were", firstTime)
-				}
-			} else {
-				if stat.ModTime() != firstTime {
-					t.Error("Output timestamp should be the same.")
-					t.Error(" first:", firstTime)
-					t.Error("second:", stat.ModTime())
-				}
-			}
-		} else {
-			t.Fatal("Failed to stat output file:", err)
-		}
+// 		if stat, err := os.Stat(out); err == nil {
+// 			if shouldRelink {
+// 				if stat.ModTime() == firstTime {
+// 					t.Error("Output timestamp should be different, but both were", firstTime)
+// 				}
+// 			} else {
+// 				if stat.ModTime() != firstTime {
+// 					t.Error("Output timestamp should be the same.")
+// 					t.Error(" first:", firstTime)
+// 					t.Error("second:", stat.ModTime())
+// 				}
+// 			}
+// 		} else {
+// 			t.Fatal("Failed to stat output file:", err)
+// 		}
 
-		after(pkg)
-	})
-}
+// 		after(pkg)
+// 	})
+// }
 
-// TestRebuildAfterNoChanges ensures that we don't rebuild if nothing
-// changes
-func TestRebuildAfterNoChanges(t *testing.T) {
-	testBuildAgain(t, false, false, func(config *Config, dir string, loadPkg loadPkgFunc) {}, func(pkg *GoPackage) {})
-}
+// // TestRebuildAfterNoChanges ensures that we don't rebuild if nothing
+// // changes
+// func TestRebuildAfterNoChanges(t *testing.T) {
+// 	testBuildAgain(t, false, false, func(config *Config, dir string, loadPkg loadPkgFunc) {}, func(pkg *GoPackage) {})
+// }
 
-// TestRebuildAfterTimestamp ensures that we don't rebuild because
-// timestamps of important files have changed. We should only rebuild if the
-// content hashes are different.
-func TestRebuildAfterTimestampChange(t *testing.T) {
-	testBuildAgain(t, false, false, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		// Ensure that we've spent some amount of time asleep
-		time.Sleep(100 * time.Millisecond)
+// // TestRebuildAfterTimestamp ensures that we don't rebuild because
+// // timestamps of important files have changed. We should only rebuild if the
+// // content hashes are different.
+// func TestRebuildAfterTimestampChange(t *testing.T) {
+// 	testBuildAgain(t, false, false, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		// Ensure that we've spent some amount of time asleep
+// 		time.Sleep(100 * time.Millisecond)
 
-		newTime := time.Now().Local()
-		os.Chtimes(filepath.Join(dir, "test.fact"), newTime, newTime)
-		os.Chtimes(filepath.Join(dir, "main/main.go"), newTime, newTime)
-		os.Chtimes(filepath.Join(dir, "a/a.go"), newTime, newTime)
-		os.Chtimes(filepath.Join(dir, "a/b.go"), newTime, newTime)
-		os.Chtimes(filepath.Join(dir, "b/a.go"), newTime, newTime)
-	}, func(pkg *GoPackage) {})
-}
+// 		newTime := time.Now().Local()
+// 		os.Chtimes(filepath.Join(dir, "test.fact"), newTime, newTime)
+// 		os.Chtimes(filepath.Join(dir, "main/main.go"), newTime, newTime)
+// 		os.Chtimes(filepath.Join(dir, "a/a.go"), newTime, newTime)
+// 		os.Chtimes(filepath.Join(dir, "a/b.go"), newTime, newTime)
+// 		os.Chtimes(filepath.Join(dir, "b/a.go"), newTime, newTime)
+// 	}, func(pkg *GoPackage) {})
+// }
 
-// TestRebuildAfterGoChange ensures that we rebuild after a content change
-// to a package's go file.
-func TestRebuildAfterGoChange(t *testing.T) {
-	testBuildAgain(t, true, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		if err := ioutil.WriteFile(filepath.Join(dir, "a", "a.go"), []byte(go_a_a+"\n"), 0666); err != nil {
-			t.Fatal("Error writing a/a.go:", err)
-		}
-	}, func(pkg *GoPackage) {
-		if !pkg.directDeps[0].rebuilt {
-			t.Fatal("android/soong/a should have rebuilt")
-		}
-		if !pkg.directDeps[1].rebuilt {
-			t.Fatal("android/soong/b should have rebuilt")
-		}
-	})
-}
+// // TestRebuildAfterGoChange ensures that we rebuild after a content change
+// // to a package's go file.
+// func TestRebuildAfterGoChange(t *testing.T) {
+// 	testBuildAgain(t, true, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		if err := ioutil.WriteFile(filepath.Join(dir, "a", "a.go"), []byte(go_a_a+"\n"), 0666); err != nil {
+// 			t.Fatal("Error writing a/a.go:", err)
+// 		}
+// 	}, func(pkg *GoPackage) {
+// 		if !pkg.directDeps[0].rebuilt {
+// 			t.Fatal("android/soong/a should have rebuilt")
+// 		}
+// 		if !pkg.directDeps[1].rebuilt {
+// 			t.Fatal("android/soong/b should have rebuilt")
+// 		}
+// 	})
+// }
 
-// TestRebuildAfterMainChange ensures that we don't rebuild any dependencies
-// if only the main package's go files are touched.
-func TestRebuildAfterMainChange(t *testing.T) {
-	testBuildAgain(t, true, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		if err := ioutil.WriteFile(filepath.Join(dir, "main", "main.go"), []byte(go_main_main+"\n"), 0666); err != nil {
-			t.Fatal("Error writing main/main.go:", err)
-		}
-	}, func(pkg *GoPackage) {
-		if pkg.directDeps[0].rebuilt {
-			t.Fatal("android/soong/a should not have rebuilt")
-		}
-		if pkg.directDeps[1].rebuilt {
-			t.Fatal("android/soong/b should not have rebuilt")
-		}
-	})
-}
+// // TestRebuildAfterMainChange ensures that we don't rebuild any dependencies
+// // if only the main package's go files are touched.
+// func TestRebuildAfterMainChange(t *testing.T) {
+// 	testBuildAgain(t, true, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		if err := ioutil.WriteFile(filepath.Join(dir, "main", "main.go"), []byte(go_main_main+"\n"), 0666); err != nil {
+// 			t.Fatal("Error writing main/main.go:", err)
+// 		}
+// 	}, func(pkg *GoPackage) {
+// 		if pkg.directDeps[0].rebuilt {
+// 			t.Fatal("android/soong/a should not have rebuilt")
+// 		}
+// 		if pkg.directDeps[1].rebuilt {
+// 			t.Fatal("android/soong/b should not have rebuilt")
+// 		}
+// 	})
+// }
 
-// TestRebuildAfterRemoveOut ensures that we rebuild if the output file is
-// missing, even if everything else doesn't need rebuilding.
-func TestRebuildAfterRemoveOut(t *testing.T) {
-	testBuildAgain(t, false, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		if err := os.Remove(filepath.Join(dir, "out", "test")); err != nil {
-			t.Fatal("Failed to remove output:", err)
-		}
-	}, func(pkg *GoPackage) {})
-}
+// // TestRebuildAfterRemoveOut ensures that we rebuild if the output file is
+// // missing, even if everything else doesn't need rebuilding.
+// func TestRebuildAfterRemoveOut(t *testing.T) {
+// 	testBuildAgain(t, false, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		if err := os.Remove(filepath.Join(dir, "out", "test")); err != nil {
+// 			t.Fatal("Failed to remove output:", err)
+// 		}
+// 	}, func(pkg *GoPackage) {})
+// }
 
-// TestRebuildAfterPartialBuild ensures that even if the build was interrupted
-// between the recompile and relink stages, we'll still relink when we run again.
-func TestRebuildAfterPartialBuild(t *testing.T) {
-	testBuildAgain(t, false, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		if err := ioutil.WriteFile(filepath.Join(dir, "main", "main.go"), []byte(go_main_main+"\n"), 0666); err != nil {
-			t.Fatal("Error writing main/main.go:", err)
-		}
+// // TestRebuildAfterPartialBuild ensures that even if the build was interrupted
+// // between the recompile and relink stages, we'll still relink when we run again.
+// func TestRebuildAfterPartialBuild(t *testing.T) {
+// 	testBuildAgain(t, false, true, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		if err := ioutil.WriteFile(filepath.Join(dir, "main", "main.go"), []byte(go_main_main+"\n"), 0666); err != nil {
+// 			t.Fatal("Error writing main/main.go:", err)
+// 		}
 
-		pkg := loadPkg()
+// 		pkg := loadPkg()
 
-		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-			t.Fatal("Got error when compiling:", err)
-		}
-		if !pkg.rebuilt {
-			t.Fatal("Package should have recompiled, but was not recompiled.")
-		}
-	}, func(pkg *GoPackage) {})
-}
+// 		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 			t.Fatal("Got error when compiling:", err)
+// 		}
+// 		if !pkg.rebuilt {
+// 			t.Fatal("Package should have recompiled, but was not recompiled.")
+// 		}
+// 	}, func(pkg *GoPackage) {})
+// }
 
-// BenchmarkInitialBuild computes how long a clean build takes (for tiny test
-// inputs).
-func BenchmarkInitialBuild(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		setupDir(b, func(config *Config, dir string, loadPkg loadPkgFunc) {
-			pkg := loadPkg()
-			if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-				b.Fatal("Got error when compiling:", err)
-			}
+// // BenchmarkInitialBuild computes how long a clean build takes (for tiny test
+// // inputs).
+// func BenchmarkInitialBuild(b *testing.B) {
+// 	for i := 0; i < b.N; i++ {
+// 		setupDir(b, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 			pkg := loadPkg()
+// 			if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 				b.Fatal("Got error when compiling:", err)
+// 			}
 
-			if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
-				b.Fatal("Got error when linking:", err)
-			}
-		})
-	}
-}
+// 			if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
+// 				b.Fatal("Got error when linking:", err)
+// 			}
+// 		})
+// 	}
+// }
 
-// BenchmarkMinIncrementalBuild computes how long an incremental build that
-// doesn't actually need to build anything takes.
-func BenchmarkMinIncrementalBuild(b *testing.B) {
-	setupDir(b, func(config *Config, dir string, loadPkg loadPkgFunc) {
-		pkg := loadPkg()
+// // BenchmarkMinIncrementalBuild computes how long an incremental build that
+// // doesn't actually need to build anything takes.
+// func BenchmarkMinIncrementalBuild(b *testing.B) {
+// 	setupDir(b, func(config *Config, dir string, loadPkg loadPkgFunc) {
+// 		pkg := loadPkg()
 
-		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-			b.Fatal("Got error when compiling:", err)
-		}
+// 		if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 			b.Fatal("Got error when compiling:", err)
+// 		}
 
-		if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
-			b.Fatal("Got error when linking:", err)
-		}
+// 		if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
+// 			b.Fatal("Got error when linking:", err)
+// 		}
 
-		b.ResetTimer()
+// 		b.ResetTimer()
 
-		for i := 0; i < b.N; i++ {
-			pkg := loadPkg()
+// 		for i := 0; i < b.N; i++ {
+// 			pkg := loadPkg()
 
-			if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
-				b.Fatal("Got error when compiling:", err)
-			}
+// 			if err := pkg.Compile(config, filepath.Join(dir, "out")); err != nil {
+// 				b.Fatal("Got error when compiling:", err)
+// 			}
 
-			if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
-				b.Fatal("Got error when linking:", err)
-			}
+// 			if err := pkg.Link(config, filepath.Join(dir, "out", "test")); err != nil {
+// 				b.Fatal("Got error when linking:", err)
+// 			}
 
-			if pkg.rebuilt {
-				b.Fatal("Should not have rebuilt anything")
-			}
-		}
-	})
-}
+// 			if pkg.rebuilt {
+// 				b.Fatal("Should not have rebuilt anything")
+// 			}
+// 		}
+// 	})
+// }
 
 ///////////////////////////////////////////////////////
 // Templates used to create fake compilable packages //
@@ -406,7 +409,7 @@ func setupDir(t T, test func(config *Config, dir string, loadPkg loadPkgFunc)) {
 	writeFile("a/b.go", go_a_b)
 	writeFile("b/a.go", go_b_a)
 
-	config := &Config{}
+	config := &Config{GoVersion: mockGoVersion}
 	config.Map("android/soong", dir)
 
 	loadPkg := func() *GoPackage {

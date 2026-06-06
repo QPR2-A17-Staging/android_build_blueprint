@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"unicode"
 
+	"encoding/json"
+
 	"github.com/google/blueprint/bpmodify"
 )
 
@@ -37,6 +39,20 @@ var (
 	addLiteral         *string
 	setBool            *string
 	replaceProperty    = new(replacements)
+	configFile         = flag.String("config", "", "path to JSON file containing batch operations (- for stdin)")
+	validate           = flag.Bool("validate", false, "validate AST after modification without writing")
+	showModule         = flag.Bool("show-module", false, "print the targeted module definition")
+)
+
+type BatchOperation struct {
+	Module   string      `json:"module"`
+	Action   string      `json:"action"`
+	Property string      `json:"property"`
+	Value    interface{} `json:"value"`
+}
+
+var (
+	batchOps []BatchOperation
 )
 
 func init() {
@@ -65,6 +81,21 @@ func report(err error) {
 func usage() {
 	fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [flags] [path ...]\n", os.Args[0])
 	flag.PrintDefaults()
+	fmt.Fprintf(flag.CommandLine.Output(), "\nBatch Operations JSON format (-config):\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "  Pass a JSON array of objects containing:\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    - module: Module name (use \"*\" for all modules)\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    - action: \"add\", \"set\", \"remove\", or \"remove-property\"\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    - property: Property name (e.g. \"deps\", \"arch.arm.cflags\")\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    - value: Value to set/add/remove (string or list of strings)\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "\n  Example:\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "  [\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    {\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "      \"module\": \"foo\",\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "      \"action\": \"add\",\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "      \"property\": \"deps\",\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "      \"value\": \"bar\"\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "    }\n")
+	fmt.Fprintf(flag.CommandLine.Output(), "  ]\n")
 }
 
 func processBp(bp *bpmodify.Blueprint) error {
@@ -73,6 +104,95 @@ func processBp(bp *bpmodify.Blueprint) error {
 		modules = bp.AllModules()
 	} else {
 		modules = bp.ModulesByName(targetedModules.idents...)
+	}
+	if *showModule {
+		defs, err := modules.GetModuleDefinitions()
+		if err != nil {
+			return err
+		}
+		for _, def := range defs {
+			fmt.Println(def)
+		}
+		return nil
+	}
+	if len(batchOps) > 0 {
+		for _, op := range batchOps {
+			var ms *bpmodify.ModuleSet
+			if op.Module == "*" {
+				ms = bp.AllModules()
+			} else {
+				ms = bp.ModulesByName(op.Module)
+			}
+
+			switch op.Action {
+			case "add":
+				props, err := ms.GetOrCreateProperty(bpmodify.List, op.Property)
+				if err != nil {
+					return err
+				}
+				switch v := op.Value.(type) {
+				case string:
+					if err := props.AddStringToList(v); err != nil {
+						return err
+					}
+				case []interface{}:
+					var strs []string
+					for _, item := range v {
+						if s, ok := item.(string); ok {
+							strs = append(strs, s)
+						}
+					}
+					if err := props.AddStringToList(strs...); err != nil {
+						return err
+					}
+				}
+			case "set":
+				switch v := op.Value.(type) {
+				case string:
+					props, err := ms.GetOrCreateProperty(bpmodify.String, op.Property)
+					if err != nil {
+						return err
+					}
+					if err := props.SetString(v); err != nil {
+						return err
+					}
+				case bool:
+					props, err := ms.GetOrCreateProperty(bpmodify.Bool, op.Property)
+					if err != nil {
+						return err
+					}
+					if err := props.SetBool(v); err != nil {
+						return err
+					}
+				}
+			case "remove":
+				props, err := ms.GetProperty(op.Property)
+				if err != nil {
+					return err
+				}
+				switch v := op.Value.(type) {
+				case string:
+					if err := props.RemoveStringFromList(v); err != nil {
+						return err
+					}
+				case []interface{}:
+					var strs []string
+					for _, item := range v {
+						if s, ok := item.(string); ok {
+							strs = append(strs, s)
+						}
+					}
+					if err := props.RemoveStringFromList(strs...); err != nil {
+						return err
+					}
+				}
+			case "remove-property":
+				if err := ms.RemoveProperty(op.Property); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 
 	if *removeProperty {
@@ -156,9 +276,22 @@ func processFile(filename string, in io.Reader, out io.Writer) error {
 		return err
 	}
 
+	if *showModule {
+		return nil
+	}
+
 	res, err := bp.Bytes()
 	if err != nil {
 		return err
+	}
+
+	if *validate {
+		_, err = bpmodify.NewBlueprint(filename, res)
+		if err != nil {
+			return fmt.Errorf("validation failed for %s: %s", filename, err)
+		}
+		fmt.Fprintf(out, "%s: Valid\n", filename)
+		return nil
 	}
 	if *list {
 		fmt.Fprintln(out, filename)
@@ -170,11 +303,11 @@ func processFile(filename string, in io.Reader, out io.Writer) error {
 		}
 	}
 	if *doDiff {
-		data, err := diff(src, res)
+		data, err := diff(src, res, filename)
 		if err != nil {
 			return fmt.Errorf("computing diff: %s", err)
 		}
-		fmt.Printf("diff %s bpfmt/%s\n", filename, filename)
+		fmt.Printf("diff -uw a/%s b/%s\n", filename, filename)
 		out.Write(data)
 	}
 	if !*list && !*write && !*doDiff {
@@ -226,27 +359,48 @@ func main() {
 		}
 		return
 	}
-	if len(targetedModules.idents) == 0 {
-		report(fmt.Errorf("-m parameter is required"))
-		return
+	if *configFile != "" {
+		var data []byte
+		var err error
+		if *configFile == "-" {
+			data, err = io.ReadAll(os.Stdin)
+		} else {
+			data, err = os.ReadFile(*configFile)
+		}
+		if err != nil {
+			report(err)
+			return
+		}
+		err = json.Unmarshal(data, &batchOps)
+		if err != nil {
+			report(err)
+			return
+		}
+	} else {
+		if len(targetedModules.idents) == 0 && !*validate && !*showModule {
+			report(fmt.Errorf("either -m, -config, -validate, or -show-module parameter is required"))
+			return
+		}
+
+		if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil && !*validate && !*showModule {
+			report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property, -str, -validate, or -show-module parameter is required"))
+			return
+		}
+
+		if *removeProperty && (len(addIdents.idents) > 0 || len(removeIdents.idents) > 0 || setString != nil || addLiteral != nil || (*replaceProperty).size() > 0) {
+			report(fmt.Errorf("-remove-property cannot be used with other parameter(s)"))
+			return
+		}
+		if *moveProperty && (len(addIdents.idents) > 0 || len(removeIdents.idents) > 0 || setString != nil || addLiteral != nil || (*replaceProperty).size() > 0) {
+			report(fmt.Errorf("-move-property cannot be used with other parameter(s)"))
+			return
+		}
+		if *moveProperty && newLocation == "" {
+			report(fmt.Errorf("-move-property must specify -new-location"))
+			return
+		}
 	}
 
-	if len(addIdents.idents) == 0 && len(removeIdents.idents) == 0 && setString == nil && addLiteral == nil && !*removeProperty && !*moveProperty && (*replaceProperty).size() == 0 && setBool == nil {
-		report(fmt.Errorf("-a, -add-literal, -r, -remove-property, -move-property, replace-property or -str parameter is required"))
-		return
-	}
-	if *removeProperty && (len(addIdents.idents) > 0 || len(removeIdents.idents) > 0 || setString != nil || addLiteral != nil || (*replaceProperty).size() > 0) {
-		report(fmt.Errorf("-remove-property cannot be used with other parameter(s)"))
-		return
-	}
-	if *moveProperty && (len(addIdents.idents) > 0 || len(removeIdents.idents) > 0 || setString != nil || addLiteral != nil || (*replaceProperty).size() > 0) {
-		report(fmt.Errorf("-move-property cannot be used with other parameter(s)"))
-		return
-	}
-	if *moveProperty && newLocation == "" {
-		report(fmt.Errorf("-move-property must specify -new-location"))
-		return
-	}
 	for i := 0; i < flag.NArg(); i++ {
 		path := flag.Arg(i)
 		switch dir, err := os.Stat(path); {
@@ -262,7 +416,7 @@ func main() {
 	}
 }
 
-func diff(b1, b2 []byte) (data []byte, err error) {
+func diff(b1, b2 []byte, filename string) (data []byte, err error) {
 	f1, err := ioutil.TempFile("", "bpfmt")
 	if err != nil {
 		return
@@ -277,7 +431,10 @@ func diff(b1, b2 []byte) (data []byte, err error) {
 	defer f2.Close()
 	f1.Write(b1)
 	f2.Write(b2)
-	data, err = exec.Command("diff", "-uw", f1.Name(), f2.Name()).CombinedOutput()
+	data, err = exec.Command(
+		"diff", "-uw",
+		f1.Name(), "--label", "a/"+filename,
+		f2.Name(), "--label", "b/"+filename).CombinedOutput()
 	if len(data) > 0 {
 		// diff exits with a non-zero status when the files don't match.
 		// Ignore that failure as long as we get output.

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"text/scanner"
 )
 
@@ -43,11 +44,11 @@ type Assignment struct {
 	Value      Expression
 	EqualsPos  scanner.Position
 	Assigner   string
-	Referenced bool
+	Referenced atomic.Bool
 }
 
 func (a *Assignment) String() string {
-	return fmt.Sprintf("%s@%s %s %s %t", a.Name, a.EqualsPos, a.Assigner, a.Value, a.Referenced)
+	return fmt.Sprintf("%s@%s %s %s %t", a.Name, a.EqualsPos, a.Assigner, a.Value, a.Referenced.Load())
 }
 
 func (a *Assignment) Pos() scanner.Position { return a.NamePos }
@@ -116,6 +117,7 @@ type Property struct {
 	NamePos  scanner.Position
 	ColonPos scanner.Position
 	Value    Expression
+	Deleted  bool
 }
 
 func (p *Property) Copy() *Property {
@@ -187,7 +189,7 @@ func hackyExpressionsAreSame(a Expression, b Expression) (equal bool, err error)
 }
 
 func hackyFingerprint(expression Expression) (fingerprint []byte, err error) {
-	assignment := &Assignment{"a", noPos, expression, noPos, "=", false}
+	assignment := &Assignment{"a", noPos, expression, noPos, "=", atomic.Bool{}}
 	module := &File{}
 	module.Defs = append(module.Defs, assignment)
 	p := newPrinter(module)
@@ -325,7 +327,18 @@ func evaluateOperator(scope *Scope, operator rune, left, right Expression) (Expr
 			return nil, err
 		}
 	case *Select:
-		v.Append = r
+		curr := v
+		for curr.Append != nil {
+			if _, ok := curr.Append.(*Select); !ok {
+				curr.Append = &Select{
+					Cases: []*SelectCase{{
+						Value: curr.Append,
+					}},
+				}
+			}
+			curr = curr.Append.(*Select)
+		}
+		curr.Append = r
 	default:
 		return nil, fmt.Errorf("operator %c not supported on %v", operator, v)
 	}
@@ -410,7 +423,7 @@ func (x *Variable) Copy() Expression {
 
 func (x *Variable) Eval(scope *Scope) (Expression, error) {
 	if assignment := scope.Get(x.Name); assignment != nil {
-		assignment.Referenced = true
+		assignment.Referenced.Store(true)
 		return assignment.Value, nil
 	}
 	return nil, fmt.Errorf("undefined variable %s", x.Name)
@@ -422,7 +435,7 @@ func (x *Variable) PrintfInto(value string) error {
 
 func (x *Variable) MarkReferencedVariables(scope *Scope) {
 	if assignment := scope.Get(x.Name); assignment != nil {
-		assignment.Referenced = true
+		assignment.Referenced.Store(true)
 	}
 }
 
@@ -517,7 +530,7 @@ func (x *Map) getPropertyImpl(name string) (Property *Property, found bool, inde
 func (x *Map) RemoveProperty(propertyName string) (removed bool) {
 	_, found, index := x.getPropertyImpl(propertyName)
 	if found {
-		x.Properties = append(x.Properties[:index], x.Properties[index+1:]...)
+		x.Properties[index].Deleted = true
 	}
 	return found
 }
@@ -621,6 +634,7 @@ func (x *List) Type() Type { return ListType }
 type String struct {
 	LiteralPos scanner.Position
 	Value      string
+	Deleted    bool
 }
 
 func (x *String) Pos() scanner.Position { return x.LiteralPos }

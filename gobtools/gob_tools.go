@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"unsafe"
 
 	"github.com/google/blueprint/dbtools"
 	"github.com/google/blueprint/proptools"
@@ -42,7 +43,7 @@ func NewEncContext(db dbtools.KeyValueStore) EncContext {
 
 type ReferencesEncoder struct {
 	encodedReferences syncmap.SyncMap[any, *encodedReference]
-	decodedReferences syncmap.SyncMap[uint64, any]
+	decodedReferences syncmap.SyncMap[proptools.Hash, any]
 	db                dbtools.KeyValueStore
 }
 
@@ -63,8 +64,8 @@ func NewReferencesEncoderForTest() *ReferencesEncoder {
 
 // encodedReference stores information about an encoded value reference.
 type encodedReference struct {
-	valueRefId          uint64        // The unique hash ID for the value.
-	valueEncodingBuffer *bytes.Buffer // The buffer containing the encoded actual value (including its own ref ID and length).
+	valueRefId          proptools.Hash // The unique hash ID for the value.
+	valueEncodingBuffer *bytes.Buffer  // The buffer containing the encoded actual value (including its own ref ID and length).
 }
 
 func (b *ReferencesEncoder) openForTests() error {
@@ -79,7 +80,7 @@ func (b *ReferencesEncoder) openForTests() error {
 func (c *ReferencesEncoder) EncodeReferences() error {
 	var err error
 	c.encodedReferences.Range(func(_ any, value *encodedReference) bool {
-		if err = c.db.Put(uint64ToBytes(value.valueRefId), value.valueEncodingBuffer.Bytes()); err != nil {
+		if err = c.db.Put(hashToBytes(value.valueRefId), value.valueEncodingBuffer.Bytes()); err != nil {
 			return false
 		}
 		return true
@@ -96,7 +97,7 @@ func (c *ReferencesEncoder) EncodeReference(value any, buf *bytes.Buffer, typ st
 	if encStruct, ok = c.encodedReferences.Load(value); !ok {
 		// If the value is encountered for the first time:
 		// Calculate a unique hash for the value using the type's specific hash seed.
-		ref, err := proptools.CalculateHash(valueHashConfig{
+		ref, err := proptools.CalculateHashReflection(valueHashConfig{
 			typ:   typ,
 			value: value,
 		})
@@ -105,7 +106,7 @@ func (c *ReferencesEncoder) EncodeReference(value any, buf *bytes.Buffer, typ st
 		}
 
 		// Encode the calculated reference ID into the main buffer (where the value's full encoded data will reside).
-		if err := EncodeSimple(buf, ref); err != nil {
+		if err := EncodeUint64(buf, ref[0]); err != nil {
 			return err
 		}
 
@@ -125,20 +126,22 @@ func (c *ReferencesEncoder) EncodeReference(value any, buf *bytes.Buffer, typ st
 	}
 	// If the value has been encoded before, just encode its existing reference ID
 	// into the output buffer. This optimizes for repeated values.
-	return EncodeSimple(buf, encStruct.valueRefId)
+	return EncodeUint64(buf, encStruct.valueRefId[0])
 }
 
 func (c *ReferencesEncoder) DecodeReference(buf *bytes.Reader, decode func(buf *bytes.Reader) (any, error)) (any, error) {
-	var ref uint64 // Variable to store the decoded reference ID.
+	var refVal uint64 // Variable to store the decoded reference ID.
 
 	// Decode the reference ID of the value from the input stream.
-	if err := DecodeSimple[uint64](buf, &ref); err != nil {
+	if err := DecodeUint64(buf, &refVal); err != nil {
 		return nil, err // Return error if decoding the reference fails.
 	}
 
+	ref := proptools.Hash{refVal}
+
 	// Try to load the value using its reference ID from the decoded values cache.
 	if v, ok := c.decodedReferences.Load(ref); !ok {
-		data, err := c.db.Get(uint64ToBytes(ref))
+		data, err := c.db.Get(hashToBytes(ref))
 		if err != nil {
 			panic(fmt.Errorf("failed to Get from db: %v", err))
 			return nil, err
@@ -163,10 +166,10 @@ type valueHashConfig struct {
 	value any
 }
 
-func uint64ToBytes(value uint64) []byte {
-	ret := make([]byte, 8)
-	binary.BigEndian.PutUint64(ret, value)
-	return ret
+func hashToBytes(value proptools.Hash) []byte {
+	var ret [proptools.HashSize]byte
+	value.PutBigEndian(ret[:])
+	return ret[:]
 }
 
 func EncodeReference[T comparable](c ReferenceEnc, value T, buf *bytes.Buffer, encode func(v T, buf *bytes.Buffer) error) error {
@@ -234,33 +237,29 @@ type CustomDec interface {
 
 // Encode a string value.
 func EncodeString(buf *bytes.Buffer, s string) error {
-	b := []byte(s)
-	err := binary.Write(buf, binary.BigEndian, int32(len(b)))
+	err := EncodeInt(buf, len(s))
 	if err != nil {
 		return err
 	}
-	_, err = buf.Write(b)
+	_, err = buf.WriteString(s)
 	return err
 }
 
 // Decode a string value.
 func DecodeString(buf *bytes.Reader, s *string) error {
-	var length int32
-	err := binary.Read(buf, binary.BigEndian, &length)
+	var length int
+	err := DecodeInt(buf, &length)
 	if err != nil {
 		return err
 	}
 	b := make([]byte, length)
 	_, err = io.ReadFull(buf, b)
 	if err == nil {
-		*s = string(b)
+		*s = unsafe.String(unsafe.SliceData(b), len(b))
 	}
 
 	return err
 }
-
-// These two methods can be further optimized using primitive specific encoding
-// and decoding methods if it becomes necessary.
 
 // Encode a primitive value.
 func EncodeSimple[T any](buf *bytes.Buffer, b T) error {
@@ -270,6 +269,81 @@ func EncodeSimple[T any](buf *bytes.Buffer, b T) error {
 // Decode a primitive value.
 func DecodeSimple[T any](buf *bytes.Reader, data *T) error {
 	return binary.Read(buf, binary.BigEndian, data)
+}
+
+func EncodeBool(buf *bytes.Buffer, b bool) error {
+	var c byte = 0
+	if b {
+		c = 1
+	}
+	_, err := buf.Write([]byte{c})
+	return err
+}
+
+func DecodeBool(buf *bytes.Reader, b *bool) error {
+	c, err := buf.ReadByte()
+	if err != nil {
+		return err
+	}
+	*b = c != 0
+	return nil
+}
+
+func EncodeVarint[T int | int16 | int32 | int64](buf *bytes.Buffer, i T) error {
+	var b [binary.MaxVarintLen64]byte
+	n := binary.PutVarint(b[:], int64(i))
+	_, err := buf.Write(b[:n])
+	return err
+}
+
+func EncodeUvarint[T uint | uint16 | uint32 | uint64](buf *bytes.Buffer, i T) error {
+	var b [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(b[:], uint64(i))
+	_, err := buf.Write(b[:n])
+	return err
+}
+
+func DecodeVarint[T int | int16 | int32 | int64](buf *bytes.Reader, i *T) error {
+	n, err := binary.ReadVarint(buf)
+	if err != nil {
+		return err
+	}
+	*i = T(n)
+	return nil
+}
+
+func DecodeUvarint[T uint | uint16 | uint32 | uint64](buf *bytes.Reader, i *T) error {
+	n, err := binary.ReadUvarint(buf)
+	if err != nil {
+		return err
+	}
+	*i = T(n)
+	return nil
+}
+
+func EncodeInt16(buf *bytes.Buffer, i int16) error   { return EncodeVarint(buf, i) }
+func EncodeInt32(buf *bytes.Buffer, i int32) error   { return EncodeVarint(buf, i) }
+func EncodeInt64(buf *bytes.Buffer, i int64) error   { return EncodeVarint(buf, i) }
+func EncodeUint16(buf *bytes.Buffer, i uint16) error { return EncodeUvarint(buf, i) }
+func EncodeUint32(buf *bytes.Buffer, i uint32) error { return EncodeUvarint(buf, i) }
+func EncodeUint64(buf *bytes.Buffer, i uint64) error { return EncodeUvarint(buf, i) }
+
+func DecodeInt16(buf *bytes.Reader, i *int16) error   { return DecodeVarint(buf, i) }
+func DecodeInt32(buf *bytes.Reader, i *int32) error   { return DecodeVarint(buf, i) }
+func DecodeInt64(buf *bytes.Reader, i *int64) error   { return DecodeVarint(buf, i) }
+func DecodeUint16(buf *bytes.Reader, i *uint16) error { return DecodeUvarint(buf, i) }
+func DecodeUint32(buf *bytes.Reader, i *uint32) error { return DecodeUvarint(buf, i) }
+func DecodeUint64(buf *bytes.Reader, i *uint64) error { return DecodeUvarint(buf, i) }
+
+func EncodeInt(buf *bytes.Buffer, i int) error { return EncodeVarint(buf, int64(i)) }
+func DecodeInt(buf *bytes.Reader, i *int) error {
+	var i64 int64
+	err := DecodeVarint(buf, &i64)
+	if err != nil {
+		return err
+	}
+	*i = int(i64)
+	return nil
 }
 
 // Encode a struct. It uses type assert to leverage Gob to encode the value when
@@ -292,7 +366,7 @@ func EncodeStruct(c EncContext, buf *bytes.Buffer, val any) error {
 // Encode an interface value.
 func EncodeInterface(c EncContext, buf *bytes.Buffer, data any) error {
 	if data == nil {
-		return EncodeSimple(buf, nilInterface)
+		return EncodeInt16(buf, int16(nilInterface))
 	}
 	intfType := valueInterface
 	if v := reflect.ValueOf(data); v.Kind() == reflect.Ptr {
@@ -302,11 +376,11 @@ func EncodeInterface(c EncContext, buf *bytes.Buffer, data any) error {
 			intfType = pointerInterface
 		}
 	}
-	if err := EncodeSimple(buf, intfType); err != nil {
+	if err := EncodeInt16(buf, int16(intfType)); err != nil {
 		return err
 	}
 	val := data.(CustomEnc)
-	if err := EncodeSimple(buf, val.GetTypeId()); err != nil {
+	if err := EncodeInt16(buf, val.GetTypeId()); err != nil {
 		return err
 	}
 	return val.Encode(c, buf)
@@ -325,12 +399,12 @@ func DecodeStruct(c EncContext, buf *bytes.Reader, data any) error {
 
 // Decode an interface value.
 func DecodeInterface(c EncContext, buf *bytes.Reader) (any, error) {
-	var intfType interfaceType
-	if err := DecodeSimple(buf, &intfType); err != nil || intfType == nilInterface {
+	var intfType int16
+	if err := DecodeInt16(buf, &intfType); err != nil || intfType == int16(nilInterface) {
 		return nil, err
 	}
 	var typeId int16
-	if err := DecodeSimple(buf, &typeId); err != nil {
+	if err := DecodeInt16(buf, &typeId); err != nil {
 		return nil, err
 	}
 	if f, ok := typeRegistry[typeId]; !ok {
@@ -339,7 +413,7 @@ func DecodeInterface(c EncContext, buf *bytes.Reader) (any, error) {
 		val := f()
 		if err := val.Decode(c, buf); err != nil {
 			return nil, err
-		} else if intfType == valueInterface {
+		} else if intfType == int16(valueInterface) {
 			return reflect.ValueOf(val).Elem().Interface(), nil
 		} else {
 			return val, nil

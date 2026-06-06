@@ -22,9 +22,13 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/depset"
 	"github.com/google/blueprint/pathtools"
+	"github.com/google/blueprint/prebuiltos"
 	"github.com/google/blueprint/proptools"
 )
+
+//go:generate go run ../../blueprint/gobtools/codegen
 
 var (
 	pctx = blueprint.NewPackageContext("github.com/google/blueprint/bootstrap")
@@ -33,6 +37,12 @@ var (
 	goTestRunnerCmd = pctx.StaticVariable("goTestRunnerCmd", filepath.Join("$ToolDir", "gotestrunner"))
 	pluginGenSrcCmd = pctx.StaticVariable("pluginGenSrcCmd", filepath.Join("$ToolDir", "loadplugins"))
 	gobGenCmd       = pctx.StaticVariable("gobGenCmd", filepath.Join("$ToolDir", "gob_gen"))
+
+	goToolchainTarget = "go_toolchain"
+
+	_ = pctx.VariableFunc("toybox", func(ctx blueprint.VariableFuncContext, config interface{}) (string, error) {
+		return filepath.Join("prebuilts/build-tools", prebuiltos.PrebuiltOS(), "bin/toybox"), nil
+	})
 
 	parallelCompile = pctx.StaticVariable("parallelCompile", func() string {
 		numCpu := runtime.NumCPU()
@@ -46,22 +56,28 @@ var (
 		return fmt.Sprintf("-c %d", numCpu)
 	}())
 
+	// We must explicitly use the $toybox path for utilities like cmp, rm, and mv in
+	// bootstrap rules. Unlike downstream Soong rules (which are wrapped by sbox or
+	// RuleBuilder with injected $PATHs), bootstrap rules execute raw commands.
+	// Explicit paths guarantee execution hermeticity on remote bots (RBE) that
+	// lack basic POSIX tools in their base image.
 	compile = pctx.StaticRule("compile",
 		blueprint.RuleParams{
 			Command: "GOROOT='$goRoot' $compileCmd $parallelCompile -o $out.tmp " +
-				"$debugFlags -p $pkgPath -complete $incFlags $embedFlags -pack $in && " +
-				"if cmp --quiet $out.tmp $out; then rm $out.tmp; else mv -f $out.tmp $out; fi",
-			CommandDeps: []string{"$compileCmd"},
+				"$debugFlags -p $pkgPath -trimpath $$(${toybox} pwd) -complete $incFlags $embedFlags -pack $in && " +
+				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
+			CommandDeps: []string{"$compileCmd", "${toybox}"},
 			Description: "compile $out",
 			Restat:      true,
 		},
 		"pkgPath", "incFlags", "embedFlags")
 
+	// See comment on compile rule for why $toybox is explicitly prefixed.
 	link = pctx.StaticRule("link",
 		blueprint.RuleParams{
 			Command: "GOROOT='$goRoot' $linkCmd -o $out.tmp $libDirFlags $in && " +
-				"if cmp --quiet $out.tmp $out; then rm $out.tmp; else mv -f $out.tmp $out; fi",
-			CommandDeps: []string{"$linkCmd"},
+				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
+			CommandDeps: []string{"$linkCmd", "${toybox}"},
 			Description: "link $out",
 			Restat:      true,
 		},
@@ -85,8 +101,8 @@ var (
 
 	verifySerializers = pctx.StaticRule("generateSerializers",
 		blueprint.RuleParams{
-			Command:     "rm -f $out && $gobGenCmd -verify $in && touch $out",
-			CommandDeps: []string{"$gobGenCmd"},
+			Command:     "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
+			CommandDeps: []string{"$gobGenCmd", "${toybox}"},
 			Description: "generate serializers $out",
 		})
 
@@ -100,30 +116,31 @@ var (
 
 	cp = pctx.StaticRule("cp",
 		blueprint.RuleParams{
-			Command:     "cp $in $out",
+			Command:     "${toybox} cp -P $in $out",
+			CommandDeps: []string{`${toybox}`},
 			Description: "cp $out",
 		},
 		"generator")
 
 	touch = pctx.StaticRule("touch",
 		blueprint.RuleParams{
-			Command:     "touch $out",
+			Command:     "${toybox} touch $out",
+			CommandDeps: []string{`${toybox}`},
 			Description: "touch $out",
 		},
 		"depfile", "generator")
 
 	cat = pctx.StaticRule("Cat",
 		blueprint.RuleParams{
-			Command:     "rm -f $out && cat $in > $out",
+			Command:     "${toybox} rm -f $out && ${toybox} cat $in > $out",
+			CommandDeps: []string{`${toybox}`},
 			Description: "concatenate files to $out",
 		})
 
-	// ubuntu 14.04 offcially use dash for /bin/sh, and its builtin echo command
-	// doesn't support -e option. Therefore we force to use /bin/bash when writing out
-	// content to file.
 	writeFile = pctx.StaticRule("writeFile",
 		blueprint.RuleParams{
-			Command:     `rm -f $out && /bin/bash -c 'echo -e -n "$$0" > $out' $content`,
+			Command:     `${toybox} rm -f $out && ${toybox} echo -e -n $content > $out`,
+			CommandDeps: []string{`${toybox}`},
 			Description: "writing file $out",
 		},
 		"content")
@@ -143,22 +160,14 @@ var (
 				`    --soong_out "$soongOutDir" ` +
 				`    --out "$outDir" ` +
 				`    $extra`,
-			CommandDeps: []string{"$builder"},
-			Description: "$builder $out",
-			Deps:        blueprint.DepsGCC,
-			Depfile:     "$out.d",
-			Restat:      true,
+			CommandDeps:     []string{"$builder"},
+			Description:     "$builder $out",
+			Deps:            blueprint.DepsGCC,
+			Depfile:         "$out.d",
+			Restat:          true,
+			SandboxDisabled: true,
 		},
 		"builder", "env", "extra", "pool")
-
-	// Work around a Ninja issue.  See https://github.com/martine/ninja/pull/634
-	phony = pctx.StaticRule("phony",
-		blueprint.RuleParams{
-			Command:     "# phony $out",
-			Description: "phony $out",
-			Generator:   true,
-		},
-		"depfile")
 
 	_ = pctx.VariableFunc("ToolDir", func(ctx blueprint.VariableFuncContext, config interface{}) (string, error) {
 		return config.(BootstrapConfig).HostToolDir(), nil
@@ -248,15 +257,22 @@ func BootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
 	}
 }
 
+// @auto-generate: gob
 type PackageInfo struct {
 	PkgPath       string
 	PkgRoot       string
 	PackageTarget string
 	TestTargets   []string
+	DirectSrcs    []string
+
+	TransitivePkgRoot       depset.DepSet[string]
+	TransitivePackageTarget depset.DepSet[string]
+	TransitiveSrcs          depset.DepSet[string]
 }
 
 var PackageProvider = blueprint.NewProvider[*PackageInfo]()
 
+// @auto-generate: gob
 type BinaryInfo struct {
 	IntermediatePath string
 	InstallPath      string
@@ -265,6 +281,7 @@ type BinaryInfo struct {
 
 var BinaryProvider = blueprint.NewProvider[*BinaryInfo]()
 
+// @auto-generate: gob
 type DocsPackageInfo struct {
 	PkgPath string
 	Srcs    []string
@@ -342,7 +359,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	archiveFile := filepath.Join(pkgRoot,
 		filepath.FromSlash(g.properties.PkgPath)+".a")
 
-	ctx.VisitDepsDepthFirst(func(module blueprint.Module) {
+	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
 			hasPlugins = true
 		}
@@ -368,7 +385,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	testArchiveFile := filepath.Join(testRoot(ctx),
 		filepath.FromSlash(g.properties.PkgPath)+".a")
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
-		g.properties.PkgPath, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs)
+		g.properties.PkgPath, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
 	// Don't build for test-only packages
 	if len(srcs) == 0 && len(genSrcs) == 0 {
@@ -379,26 +396,68 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		return
 	}
 
+	incFlags, deps, _, _, transitivePkgRoot, transitivePackageTarget, depsSrcs := collectGoDeps(ctx)
 	buildGoPackage(ctx, pkgRoot, g.properties.PkgPath, archiveFile,
-		srcs, genSrcs, g.properties.EmbedSrcs)
+		srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, depsSrcs.ToList())
+
 	blueprint.SetProvider(ctx, PackageProvider, &PackageInfo{
 		PkgPath:       g.properties.PkgPath,
 		PkgRoot:       pkgRoot,
 		PackageTarget: archiveFile,
 		TestTargets:   testResultFile,
+		DirectSrcs:    pathtools.PrefixPaths(srcs, ctx.ModuleDir()),
+
+		TransitivePkgRoot:       transitivePkgRoot,
+		TransitivePackageTarget: transitivePackageTarget,
+		TransitiveSrcs:          depsSrcs,
 	})
 }
 
-func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string) {
+func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFlags, linkFlagsDeps []string,
+	transitivePkgRoot, transitivePackageTarget, transitiveSrcs depset.DepSet[string]) {
+
+	transitivePkgRootBuilder := depset.NewBuilder[string](depset.POSTORDER)
+	transitivePackageTargetBuilder := depset.NewBuilder[string](depset.POSTORDER)
+	transitiveSrcsBuilder := depset.NewBuilder[string](depset.POSTORDER)
+
+	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
+		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
+			incDir := info.PkgRoot
+			target := info.PackageTarget
+			incFlags = append(incFlags, "-I "+incDir)
+			incFlagsDeps = append(incFlagsDeps, target)
+			transitivePkgRootBuilder.Direct(info.PkgRoot).Transitive(info.TransitivePkgRoot)
+			transitivePackageTargetBuilder.Direct(info.PackageTarget).Transitive(info.TransitivePackageTarget)
+			transitiveSrcsBuilder.Direct(info.DirectSrcs...).Transitive(info.TransitiveSrcs)
+		}
+	})
+
+	transitivePkgRoot = transitivePkgRootBuilder.Build()
+	transitivePackageTarget = transitivePackageTargetBuilder.Build()
+	transitiveSrcs = transitiveSrcsBuilder.Build()
+
+	linkFlagsDeps = transitivePackageTarget.ToList()
+	for _, libDir := range transitivePkgRoot.ToList() {
+		linkFlags = append(linkFlags, "-L "+libDir)
+	}
+	return
+}
+
+// buildVerifySerializers creates a rule to verify that the serializers for the package are up to date.
+// It takes transitiveSrcs (sources from dependencies) as implicit dependencies to ensure that
+// a change in any dependency's source code will re-trigger the verification of this package's serializers,
+// ensuring correct incremental builds.
+func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string, transitiveSrcs []string, archiveFile string) {
 	var srcPaths []string
 	for _, src := range srcs {
 		srcPaths = append(srcPaths, filepath.Join(moduleSrcDir(ctx), src))
 	}
 
 	ctx.Build(pctx, blueprint.BuildParams{
-		Rule:    verifySerializers,
-		Inputs:  srcPaths,
-		Outputs: []string{outputFile},
+		Rule:      verifySerializers,
+		Inputs:    srcPaths,
+		Implicits: append([]string{archiveFile}, transitiveSrcs...),
+		Outputs:   []string{outputFile},
 	})
 }
 
@@ -426,6 +485,7 @@ type GoBinary struct {
 			Srcs     []string
 			TestSrcs []string
 		}
+		Runtime_host_tool_deps []string
 	}
 
 	installPath string
@@ -474,7 +534,7 @@ func (g *GoBinary) Properties() []interface{} {
 func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	var (
 		name            = ctx.ModuleName()
-		objDir          = moduleObjDir(ctx)
+		objDir          = packageRoot(ctx)
 		archiveFile     = filepath.Join(objDir, name+".a")
 		testArchiveFile = filepath.Join(testRoot(ctx), name+".a")
 		aoutFile        = filepath.Join(objDir, name)
@@ -487,7 +547,7 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		g.installPath = filepath.Join(ctx.Config().(BootstrapConfig).HostToolDir(), name)
 	}
 
-	ctx.VisitDirectDeps(func(module blueprint.Module) {
+	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
 			hasPlugins = true
 		}
@@ -496,8 +556,6 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		pluginSrc = filepath.Join(moduleGenSrcDir(ctx), "plugin.go")
 		genSrcs = append(genSrcs, pluginSrc)
 	}
-
-	var testDeps []string
 
 	if hasPlugins && !buildGoPluginLoader(ctx, "main", pluginSrc) {
 		return
@@ -513,32 +571,22 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	}
 
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
-		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs)
-	testDeps = append(testDeps, testResultFile...)
+		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
-	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs)
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
-	var linkDeps []string
-	var libDirFlags []string
-	ctx.VisitDepsDepthFirst(func(module blueprint.Module) {
-		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
-			linkDeps = append(linkDeps, info.PackageTarget)
-			libDir := info.PkgRoot
-			libDirFlags = append(libDirFlags, "-L "+libDir)
-			testDeps = append(testDeps, info.TestTargets...)
-		}
-	})
+	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
 	linkArgs := map[string]string{}
-	if len(libDirFlags) > 0 {
-		linkArgs["libDirFlags"] = strings.Join(libDirFlags, " ")
+	if len(linkFlags) > 0 {
+		linkArgs["libDirFlags"] = strings.Join(linkFlags, " ")
 	}
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      link,
 		Outputs:   []string{aoutFile},
 		Inputs:    []string{archiveFile},
-		Implicits: linkDeps,
+		Implicits: append(linkFlagsDeps, goToolchainPhony()),
 		Args:      linkArgs,
 	})
 
@@ -546,7 +594,7 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 
 	var validations []string
 	if ctx.Config().(BootstrapConfig).RunGoTests() {
-		validations = testDeps
+		validations = testResultFile
 	}
 
 	if !g.skipInstall {
@@ -570,7 +618,7 @@ func buildGoPluginLoader(ctx blueprint.ModuleContext, pkgPath, pluginSrc string)
 	ret := true
 
 	var pluginPaths []string
-	ctx.VisitDirectDeps(func(module blueprint.Module) {
+	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
 			if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
 				pluginPaths = append(pluginPaths, info.PkgPath)
@@ -613,22 +661,12 @@ func generateEmbedcfgFile(ctx blueprint.ModuleContext, files []string, srcDir st
 }
 
 func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
-	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string) {
+	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string,
+	incFlags []string, deps []string, transitiveSrcs []string) {
 
 	srcDir := moduleSrcDir(ctx)
 	srcFiles := pathtools.PrefixPaths(srcs, srcDir)
 	srcFiles = append(srcFiles, genSrcs...)
-
-	var incFlags []string
-	var deps []string
-	ctx.VisitDepsDepthFirst(func(module blueprint.Module) {
-		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
-			incDir := info.PkgRoot
-			target := info.PackageTarget
-			incFlags = append(incFlags, "-I "+incDir)
-			deps = append(deps, target)
-		}
-	})
 
 	compileArgs := map[string]string{
 		"pkgPath": pkgPath,
@@ -643,13 +681,14 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 		generateEmbedcfgFile(ctx, embedSrcs, srcDir, embedcfgFile)
 		compileArgs["embedFlags"] = "-embedcfg " + embedcfgFile
 		deps = append(deps, embedcfgFile)
+		deps = append(deps, pathtools.PrefixPaths(embedSrcs, srcDir)...)
 	}
 
 	var validations []string
 
 	if ctx.Config().(BootstrapConfig).IsBootstrap() {
 		verifySerializers := archiveFile + ".verify_serializers"
-		buildVerifySerializers(ctx, verifySerializers, srcs)
+		buildVerifySerializers(ctx, verifySerializers, srcs, transitiveSrcs, archiveFile)
 		validations = append(validations, verifySerializers)
 	}
 
@@ -657,29 +696,63 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 		Rule:        compile,
 		Outputs:     []string{archiveFile},
 		Inputs:      srcFiles,
-		Implicits:   deps,
+		Implicits:   append(deps, goToolchainPhony()),
 		Args:        compileArgs,
 		Validations: validations,
 	})
 }
 
 func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
-	pkgPath string, srcs, genSrcs, testSrcs []string, embedSrcs []string) []string {
+	pkgPath string, srcs, genSrcs, testSrcs []string, embedSrcs []string, testData []string) []string {
+
+	var testDeps []string
+	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
+		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
+			testDeps = append(testDeps, info.TestTargets...)
+		}
+	})
 
 	if len(testSrcs) == 0 {
+		if len(testDeps) > 0 {
+			testDependencies := filepath.Join(testRoot, "test.dependencies")
+			ctx.Build(pctx, blueprint.BuildParams{
+				Rule:        touch,
+				Outputs:     []string{testDependencies},
+				Validations: testDeps,
+			})
+			return []string{testDependencies}
+		}
 		return nil
 	}
 
 	srcDir := moduleSrcDir(ctx)
 	testFiles := pathtools.PrefixPaths(testSrcs, srcDir)
 
+	var testDataPaths []string
+	for _, pattern := range testData {
+		paths, err := ctx.GlobWithDeps(filepath.Join(srcDir, pattern), nil)
+		if err != nil {
+			panic(err)
+		}
+		// Downstream build engines (Ninja/Siso) do not support standard directories as direct inputs.
+		// Siso's action sandboxing layer explicitly aborts mounting if an input resolves to a standard directory.
+		// Therefore, we filter out standard directories (ending with '/') while retaining files and directory symlinks.
+		for _, p := range paths {
+			if !strings.HasSuffix(p, "/") {
+				testDataPaths = append(testDataPaths, p)
+			}
+		}
+	}
+
 	mainFile := filepath.Join(testRoot, "test.go")
 	testArchive := filepath.Join(testRoot, "test.a")
-	testFile := filepath.Join(testRoot, "test")
+	testBinary := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
 
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
+
 	buildGoPackage(ctx, testRoot, pkgPath, testPkgArchive,
-		append(srcs, testSrcs...), genSrcs, embedSrcs)
+		append(srcs, testSrcs...), genSrcs, embedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:    goTestMain,
@@ -690,23 +763,14 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		},
 	})
 
-	linkDeps := []string{testPkgArchive}
-	libDirFlags := []string{"-L " + testRoot}
-	testDeps := []string{}
-	ctx.VisitDepsDepthFirst(func(module blueprint.Module) {
-		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
-			linkDeps = append(linkDeps, info.PackageTarget)
-			libDir := info.PkgRoot
-			libDirFlags = append(libDirFlags, "-L "+libDir)
-			testDeps = append(testDeps, info.TestTargets...)
-		}
-	})
+	linkFlagsDeps = append([]string{testPkgArchive}, linkFlagsDeps...)
+	linkFlags = append([]string{"-L " + testRoot}, linkFlags...)
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      compile,
 		Outputs:   []string{testArchive},
 		Inputs:    []string{mainFile},
-		Implicits: []string{testPkgArchive},
+		Implicits: []string{testPkgArchive, goToolchainPhony()},
 		Args: map[string]string{
 			"pkgPath":  "main",
 			"incFlags": "-I " + testRoot,
@@ -715,23 +779,31 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      link,
-		Outputs:   []string{testFile},
+		Outputs:   []string{testBinary},
 		Inputs:    []string{testArchive},
-		Implicits: linkDeps,
+		Implicits: append(linkFlagsDeps, goToolchainPhony()),
 		Args: map[string]string{
-			"libDirFlags": strings.Join(libDirFlags, " "),
+			"libDirFlags": strings.Join(linkFlags, " "),
 		},
 	})
 
+	testArgs := map[string]string{
+		"pkg":       pkgPath,
+		"pkgSrcDir": filepath.Dir(testFiles[0]),
+	}
+
 	ctx.Build(pctx, blueprint.BuildParams{
-		Rule:        test,
-		Outputs:     []string{testPassed},
-		Inputs:      []string{testFile},
+		Rule:    test,
+		Outputs: []string{testPassed},
+		Inputs:  []string{testBinary},
+		// We mount a single test source file (testSrcFiles[0]) as an implicit input to the test action.
+		// While Go test binaries are self-contained and do not read source files at runtime, mounting at least
+		// one package file is structurally required to force Siso/nsjail to create the physical package source
+		// directory (srcDir) inside the sandbox container overlay. Without this, modules whose testData assets reside
+		// exclusively outside their package directory (e.g., ../examples/) crash on Chdir during test initialization.
+		Implicits:   append(append(testDataPaths, prebuiltBuildTools(ctx)...), testFiles[0]),
 		Validations: testDeps,
-		Args: map[string]string{
-			"pkg":       pkgPath,
-			"pkgSrcDir": filepath.Dir(testFiles[0]),
-		},
+		Args:        testArgs,
 	})
 
 	return []string{testPassed}
@@ -739,6 +811,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 var PrimaryBuilderProvider = blueprint.NewMutatorProvider[PrimaryBuilderInfo]("bootstrap_deps")
 
+// @auto-generate: gob
 type PrimaryBuilderInfo struct{}
 
 type singleton struct {
@@ -751,6 +824,10 @@ func newSingletonFactory() func() blueprint.Singleton {
 }
 
 func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
+	// Create the go_toolchain phony rule in a singleton to ensure deterministic
+	// Ninja file generation regardless of parallel module evaluation order.
+	emitGoToolchainPhony(ctx)
+
 	// Find the module that's marked as the "primary builder", which means it's
 	// creating the binary that we'll use to generate the non-bootstrap
 	// build.ninja file.
@@ -839,7 +916,6 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 			Rule:    blueprint.Phony,
 			Outputs: []string{"blueprint_tools"},
 			Inputs:  blueprintTools,
-			Default: true,
 		})
 	}
 
@@ -848,7 +924,6 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 		Rule:    blueprint.Phony,
 		Outputs: []string{"blueprint_tests"},
 		Inputs:  blueprintTests,
-		Default: true,
 	})
 
 	// Add a phony target for running go tests
@@ -857,6 +932,10 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 		Outputs: []string{"blueprint_go_packages"},
 		Inputs:  blueprintGoPackages,
 	})
+}
+
+func (s *singleton) IncrementalSupported() bool {
+	return false
 }
 
 // packageRoot returns the module-specific package root directory path.  This
@@ -881,14 +960,77 @@ func moduleSrcDir(ctx blueprint.ModuleContext) string {
 	return ctx.ModuleDir()
 }
 
-// moduleObjDir returns the module-specific object directory path.
-func moduleObjDir(ctx blueprint.ModuleContext) string {
-	toolDir := ctx.Config().(BootstrapConfig).HostToolDir()
-	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "obj")
-}
-
 // moduleGenSrcDir returns the module-specific generated sources path.
 func moduleGenSrcDir(ctx blueprint.ModuleContext) string {
 	toolDir := ctx.Config().(BootstrapConfig).HostToolDir()
 	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "gen")
+}
+
+// prebuiltBuildTools stages host tools as implicit dependencies for Go unit tests.
+// While tests invoking simple utilities could use internal Go helper processes, integration suites
+// (e.g., proptools shell escaping tests) explicitly run external subshells (/bin/sh) with custom
+// commands to validate string parsing. Staging these prebuilts—including their corresponding lib64/
+// shared libraries to resolve dynamic dependencies—ensures execution hermeticity inside minimal
+// nsjail containers lacking base POSIX utilities.
+func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
+	var tools []string
+	os := prebuiltos.PrebuiltOS()
+	for _, pattern := range []string{
+		"prebuilts/build-tools/path/" + os + "/*",
+		"prebuilts/build-tools/" + os + "/bin/*",
+		"prebuilts/build-tools/" + os + "/lib64/*",
+	} {
+		paths, err := ctx.GlobWithDeps(pattern, nil)
+		if err != nil {
+			panic(err)
+		}
+		for _, p := range paths {
+			if !strings.HasSuffix(p, "/") {
+				tools = append(tools, p)
+			}
+		}
+	}
+	return tools
+}
+
+func goToolchainPhony() string {
+	return goToolchainTarget
+}
+
+func emitGoToolchainPhony(ctx blueprint.SingletonContext) {
+	goroot := goRoot()
+	osArch := runtime.GOOS + "_" + runtime.GOARCH
+
+	// Exclude Go race detector precompiled objects (e.g. linux_amd64_race)
+	// which are not needed for standard bootstrap builds. We also exclude
+	// pkg/tool here since specific rules add the exact binary as an implicit dep.
+	//
+	// The expected structure of GOROOT/pkg is:
+	//   include/        <-- Headers
+	//   linux_amd64/    <-- Standard library .a files
+	//   linux_amd64_race/ (Excluded)
+	//   tool/           (Excluded)
+	pathsToGlob := []string{
+		"pkg/include/**/*",
+		"pkg/" + osArch + "/**/*",
+	}
+
+	var inputs []string
+	for _, p := range pathsToGlob {
+		files, err := ctx.GlobWithDeps(filepath.Join(goroot, p), nil)
+		if err != nil {
+			panic(fmt.Errorf("Failed to glob GOROOT %q subpath %q: %s", goroot, p, err))
+		}
+		for _, f := range files {
+			if !strings.HasSuffix(f, "/") {
+				inputs = append(inputs, f)
+			}
+		}
+	}
+
+	ctx.Build(pctx, blueprint.BuildParams{
+		Rule:    blueprint.Phony,
+		Outputs: []string{goToolchainTarget},
+		Inputs:  inputs,
+	})
 }

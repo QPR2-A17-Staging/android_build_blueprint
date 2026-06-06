@@ -20,7 +20,6 @@ import (
 	"slices"
 
 	"github.com/google/blueprint/pool"
-	"github.com/google/blueprint/proptools"
 )
 
 // TransitionMutator implements a top-down mechanism where a module tells its
@@ -88,6 +87,12 @@ type TransitionMutator interface {
 	// on.
 	Split(ctx BaseModuleContext) []TransitionInfo
 
+	// SplitOnDemand returns the set of additional supported variations.
+	// Unlike Split(), these are not created when the transition runs.
+	// However if a subsequent mutator requests one of these variations via
+	// AddDependency*, the variation will be created adhoc.
+	SplitOnDemand(ctx BaseModuleContext) []TransitionInfo
+
 	// OutgoingTransition is called on a module to determine which variation it wants
 	// from its direct dependencies. The dependency itself can override this decision.
 	// This method should not mutate the module itself.
@@ -111,7 +116,7 @@ type TransitionMutator interface {
 	// if the variation does not contain all the information from the TransitionInfo, in which case the
 	// TransitionMutator can panic in TransitionInfoFromVariation, and adding dependencies with explicit variations
 	// for this TransitionMutator is not supported.
-	TransitionInfoFromVariation(string) TransitionInfo
+	TransitionInfoFromVariation(string) (TransitionInfo, error)
 }
 
 type IncomingTransitionContext interface {
@@ -150,6 +155,13 @@ type IncomingTransitionContext interface {
 
 	// PropertyErrorf reports an error at the line number of a property in the module definition.
 	PropertyErrorf(property, fmt string, args ...interface{})
+
+	// OtherModulePropertyErrorf reports an error at the line number of a property in the given module definition.
+	OtherModulePropertyErrorf(module ModuleOrProxy, property, fmt string, args ...interface{})
+
+	// HasMutatorFinished returns true if the given mutator has finished running.
+	// It will panic if given an invalid mutator name.
+	HasMutatorFinished(mutatorName string) bool
 }
 
 type OutgoingTransitionContext interface {
@@ -189,12 +201,19 @@ type TransitionInfo interface {
 	// as their configuration.  It must return a unique value for each valid TransitionInfo in order to avoid
 	// conflicts, and all identical TransitionInfos must return the same value.
 	Variation() string
+
+	// MatchesAny returns true if this TransitionInfo should match any variation name during
+	// on-demand variant creation.
+	MatchesAny() bool
 }
+
+type TransitionInfos []TransitionInfo
 
 type transitionMutatorImpl struct {
 	name          string
 	mutator       TransitionMutator
 	index         int
+	mutatorIndex  int // index across all mutators.
 	inputVariants map[*moduleGroup][]*moduleInfo
 	neverFar      bool
 }
@@ -216,36 +235,42 @@ func (t *transitionMutatorImpl) addRequiredVariation(m *moduleInfo, variation st
 
 	// This is only a consistency check. Leaking the variations of a transition
 	// mutator to another one could well lead to issues that are difficult to
-	// track down.
-	if m.currentTransitionMutator != "" && m.currentTransitionMutator != t.name {
+	// track down. Here we also check if the module's finishedMutator is smaller
+	// than the current one to tolerate stale transition state during partial
+	// analysis or VoD reruns. Dependencies that already finished this mutator
+	// skip the cleanup phase, so we only validate `currentTransitionMutator`
+	// for uncompleted modules.
+	if m.finishedMutator < t.mutatorIndex && m.currentTransitionMutator != "" && m.currentTransitionMutator != t.name {
 		panic(fmt.Errorf("transition mutator is %s in mutator %s", m.currentTransitionMutator, t.name))
 	}
 
 	m.currentTransitionMutator = t.name
-	hash, err := proptools.CalculateHash(transitionInfo)
-	if err != nil {
-		panic(err)
+	if m.incomingTransitionInfos == nil {
+		m.incomingTransitionInfos = make(map[string]TransitionInfo)
 	}
-	if existing, exists := m.incomingTransitionInfoHashes[variation]; exists {
-		if existing != hash {
-			panic(fmt.Errorf("TransitionInfo %#v and %#v are different but have same variation %q (hash %x vs %x)",
-				m.incomingTransitionInfos[variation], transitionInfo, variation, existing, hash))
-		}
-	} else {
-		if m.incomingTransitionInfos == nil {
-			m.incomingTransitionInfos = make(map[string]TransitionInfo)
-			m.incomingTransitionInfoHashes = make(map[string]uint64)
-		}
-		m.incomingTransitionInfos[variation] = transitionInfo
-		m.incomingTransitionInfoHashes[variation] = hash
-	}
+	m.incomingTransitionInfos[variation] = transitionInfo
 }
 
 func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
 	module := mctx.(*mutatorContext).module
 	mutatorSplits := t.mutator.Split(mctx)
+	if mctx.base().context.GetSplitAllVariants() {
+		// If splitAllVariants=true, frontload the creation of all supported variants.
+		for _, onDemandSplit := range t.mutator.SplitOnDemand(mctx) {
+			exists := slices.ContainsFunc(mutatorSplits, func(ti TransitionInfo) bool {
+				return ti.Variation() == onDemandSplit.Variation()
+			})
+			if !exists {
+				mutatorSplits = append(mutatorSplits, onDemandSplit)
+			}
+		}
+	}
 	if mutatorSplits == nil || len(mutatorSplits) == 0 {
 		panic(fmt.Errorf("transition mutator %s returned no splits for module %s", t.name, mctx.ModuleName()))
+	}
+	if module.createdOnDemand {
+		module.createdOnDemandSupportedSplits = append(mutatorSplits, t.mutator.SplitOnDemand(mctx)...)
+		return
 	}
 
 	// transitionVariations for given a module can be mutated by the module itself
@@ -258,7 +283,6 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
 	transitionVariations := slices.Sorted(maps.Keys(module.incomingTransitionInfos))
 	transitionInfoMap := module.incomingTransitionInfos
 	module.incomingTransitionInfos = nil
-	module.incomingTransitionInfoHashes = nil
 
 	splitsVariations := make([]string, 0, len(mutatorSplits))
 	for _, splitTransitionInfo := range mutatorSplits {
@@ -288,6 +312,9 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
 	module.outgoingTransitionCache = outgoingTransitionVariationCache
 	module.splitTransitionVariations = transitionVariations
 	module.splitTransitionInfos = transitionInfos
+	if !mctx.base().context.GetSplitAllVariants() {
+		module.group.registerSupportedVariants(t.name, t.mutator.SplitOnDemand(mctx))
+	}
 }
 
 var (
@@ -329,6 +356,14 @@ func (c *transitionContextImpl) ModuleErrorf(fmt string, args ...interface{}) {
 
 func (c *transitionContextImpl) PropertyErrorf(property, fmt string, args ...interface{}) {
 	c.error(c.context.PropertyErrorf(c.dep.logicModule, property, fmt, args...))
+}
+
+func (c *transitionContextImpl) OtherModulePropertyErrorf(module ModuleOrProxy, property, fmt string, args ...interface{}) {
+	c.error(c.context.PropertyErrorf(module, property, fmt, args...))
+}
+
+func (c *transitionContextImpl) HasMutatorFinished(mutatorName string) bool {
+	return c.context.HasMutatorFinished(mutatorName)
 }
 
 type outgoingTransitionContextImpl struct {
@@ -397,6 +432,29 @@ func (t *transitionMutatorImpl) transition(mctx BaseModuleContext) Transition {
 
 func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 	mc := mctx.(*mutatorContext)
+
+	// Assumes that each android tranition mutator does not create more than 16 splits.
+	sortIndexBuffer := 16
+
+	// on demand variant.
+	if mc.module.createdOnDemand {
+		variant, _ := mc.module.requestedOnDemandVariant.variations[t.name]
+		mc.module.variant = newVariant(mc.module, t.name, variant)
+		var onDemandVariantInfo TransitionInfo
+		if t.index < len(mc.module.requestedOnDemandTransitionInfos) && mc.module.requestedOnDemandTransitionInfos[t.index] != nil {
+			onDemandVariantInfo = mc.module.requestedOnDemandTransitionInfos[t.index]
+		} else if info, err := t.mutator.TransitionInfoFromVariation(variant); err == nil {
+			onDemandVariantInfo = info
+		}
+		mc.context.setModuleTransitionInfo(mc.module, t, onDemandVariantInfo)
+		// TODO (b/448182248): remove the image special case.
+		if t.name == "image" || t.name == "arch" || t.name == "os" {
+			mc.module.sortIndex =
+				sortIndexBuffer*mc.module.sortIndex +
+					slices.Index(mc.module.createdOnDemandSupportedSplits, onDemandVariantInfo)
+		}
+		return
+	}
 	// Fetch and clean up transition mutator state. No locking needed since the
 	// only time interaction between multiple modules is required is during the
 	// computation of the variations required by a given module.
@@ -409,6 +467,10 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 	mc.module.currentTransitionMutator = ""
 
 	if len(variations) < 1 {
+		if mc.module.createdOnDemand {
+			mc.module.createdOnDemandIncompatible = true
+			return
+		}
 		panic(fmt.Errorf("no variations found for module %s by mutator %s",
 			mctx.ModuleName(), t.name))
 	}
@@ -418,9 +480,16 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
 		mc.context.convertDepsToVariation(mc.module, 0,
 			chooseDepByIndexes(mc.mutator.name, outgoingTransitionCache))
 		mc.context.setModuleTransitionInfo(mc.module, t, transitionInfos[0])
+		if t.name == "image" || t.name == "arch" || t.name == "os" {
+			mc.module.sortIndex = sortIndexBuffer * mc.module.sortIndex
+		}
 	} else {
 		modules := mc.createVariationsWithTransition(variations, outgoingTransitionCache)
 		for i, module := range modules {
+			if t.name == "image" || t.name == "arch" || t.name == "os" {
+				// TODO (b/448182248): remove the image special case.
+				module.sortIndex = sortIndexBuffer*module.sortIndex + i
+			}
 			mc.context.setModuleTransitionInfo(module, t, transitionInfos[i])
 		}
 	}
@@ -459,6 +528,7 @@ func (c *Context) RegisterTransitionMutator(name string, mutator TransitionMutat
 	c.RegisterBottomUpMutator(name+"_mutate", impl.mutateMutator)
 
 	impl.index = len(c.transitionMutators)
+	impl.mutatorIndex = len(c.mutatorInfo) - 1
 	c.transitionMutators = append(c.transitionMutators, impl)
 	c.transitionMutatorNames = append(c.transitionMutatorNames, name)
 

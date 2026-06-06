@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/google/blueprint/uniquelist"
 )
@@ -47,6 +48,21 @@ func (d Deps) String() string {
 	}
 }
 
+type RemoteEnabledStatus int
+
+const (
+	RemoteEnabledDefault RemoteEnabledStatus = iota
+	RemoteEnabled
+	RemoteDisabled
+)
+
+type RemotePlatform int
+
+const (
+	RemotePlatformDefault RemotePlatform = iota
+	RemotePlatformJava16
+)
+
 // A PoolParams object contains the set of parameters that make up a Ninja pool
 // definition.
 type PoolParams struct {
@@ -58,20 +74,145 @@ type PoolParams struct {
 // definition.
 type RuleParams struct {
 	// These fields correspond to a Ninja variable of the same name.
-	Command        string // The command that Ninja will run for the rule.
-	Depfile        string // The dependency file name.
-	Deps           Deps   // The format of the dependency file.
-	Description    string // The description that Ninja will print for the rule.
-	Generator      bool   // Whether the rule generates the Ninja manifest file.
-	Pool           Pool   // The Ninja pool to which the rule belongs.
-	Restat         bool   // Whether Ninja should re-stat the rule's outputs.
-	Rspfile        string // The response file.
-	RspfileContent string // The response file content.
+	Command2        Command             // The command that Ninja will run for the rule.
+	Command         string              // The command that Ninja will run for the rule.
+	Depfile         string              // The dependency file name.
+	Deps            Deps                // The format of the dependency file.
+	Description     string              // The description that Ninja will print for the rule.
+	Generator       bool                // Whether the rule generates the Ninja manifest file.
+	Pool            Pool                // The Ninja pool to which the rule belongs.
+	Restat          bool                // Whether Ninja should re-stat the rule's outputs.
+	Rspfile         string              // The response file.
+	RspfileContent  string              // The response file content.
+	SandboxDisabled bool                // Whether to disable sandboxing for this rule
+	Source          string              // A string identify the source of this rule, used to dedup rules in the reporting of certain metrics
+	Remote          RemoteEnabledStatus // Whether the rule is remote-executable.
+	RemotePlatform  RemotePlatform      // The "platform" to run the action in, which determines the type of build machine.
+	RemoteTimeout   int                 // The timeout in minutes, default 20
 
 	// These fields are used internally in Blueprint
-	CommandDeps      []string // Command-specific implicit dependencies to prepend to builds
-	CommandOrderOnly []string // Command-specific order-only dependencies to prepend to builds
-	Comment          string   // The comment that will appear above the definition.
+	CommandDeps      []string   // Command-specific implicit dependencies to prepend to builds
+	CommandDepsTools []HostTool // Command-specific implicit dependencies, but host tools, used to update CommandDeps
+	CommandOrderOnly []string   // Command-specific order-only dependencies to prepend to builds
+	Comment          string     // The comment that will appear above the definition.
+}
+
+// A command that ninja will run. It's an interpolation of strings and references to host tools,
+// created with the NewCommand() function.
+type Command struct {
+	command []any
+}
+
+func (c *Command) IsEmpty() bool {
+	return len(c.command) == 0
+}
+
+func (c *Command) getCommandAndDepsAndOrderOnlys(config any) (string, []string, []string, error) {
+	var result strings.Builder
+	var deps []string
+	var orderOnlys []string
+	for _, part := range c.command {
+		switch p := part.(type) {
+		case string:
+			result.WriteString(p)
+		case HostTool:
+			cmd, newDeps, newOrderOnlys, err := p.GetValueAndDeps(config)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			result.WriteString(cmd)
+			deps = append(deps, newDeps...)
+			orderOnlys = append(orderOnlys, newOrderOnlys...)
+		default:
+			panic(fmt.Sprintf("unexpected type in Command: %v", p))
+		}
+	}
+	return result.String(), deps, orderOnlys, nil
+}
+
+// A host tool that may be used an a RuleParam's Command2.
+// The value is the value to put in the command line, and deps are values to put in CommandDeps.
+// The tool must be listed in Deps even if it is simply the Value, as some tools like toybox
+// may supply default arguments in Value as well, in which case Value couldn't be directly used
+// as a dep.
+type HostTool struct {
+	// The inner pointer is so that the HostTool can be passed by value to NewCommand().
+	// If the contents of inner were inlined here, the HostTool would be copied when passing
+	// to NewCommand(), causing the once to not have an affect and the callback function to be
+	// recalculated many times.
+	inner *hostToolInner
+}
+
+type hostToolCachedResult struct {
+	name       string
+	value      string
+	deps       []string
+	orderOnlys []string
+	err        error
+}
+
+type hostToolInner struct {
+	mu    sync.Mutex
+	cache map[any]hostToolCachedResult
+	f     func(config any) (HostToolParams, error)
+}
+
+func (h *HostTool) readAndWriteCache(config any) hostToolCachedResult {
+	h.inner.mu.Lock()
+	defer h.inner.mu.Unlock()
+
+	if h.inner.cache == nil {
+		h.inner.cache = make(map[any]hostToolCachedResult)
+	}
+
+	if res, ok := h.inner.cache[config]; ok {
+		return res
+	}
+
+	params, err := h.inner.f(config)
+	res := hostToolCachedResult{
+		name:       params.Name,
+		value:      params.Value,
+		deps:       params.Deps,
+		orderOnlys: params.OrderOnlys,
+		err:        err,
+	}
+	h.inner.cache[config] = res
+	return res
+}
+
+// Gets the value (the string to put in the command line) and deps of this host tool.
+// Generally, you shouldn't call this, you should pass the HostTool to a blueprint.NewCommand().
+// However in some cases where we build a command from strings it's necessary.
+func (h *HostTool) GetValueAndDeps(config any) (string, []string, []string, error) {
+	res := h.readAndWriteCache(config)
+	return res.value, res.deps, res.orderOnlys, res.err
+}
+
+func (h *HostTool) Name(config any) (string, error) {
+	res := h.readAndWriteCache(config)
+	return res.name, res.err
+}
+
+type HostToolParams struct {
+	Name       string
+	Value      string
+	Deps       []string
+	OrderOnlys []string
+}
+
+func NewCommand(args ...any) Command {
+	for _, arg := range args {
+		switch arg.(type) {
+		case string:
+		case HostTool:
+		default:
+			panic(fmt.Sprintf("unexpected type in NewCommand: %v", arg))
+		}
+	}
+	return Command{
+		args,
+	}
 }
 
 // A BuildParams object contains the set of parameters that make up a Ninja
@@ -137,10 +278,12 @@ type ruleDef struct {
 	Comment          string
 	Pool             Pool
 	Variables        map[string]*ninjaString
+	SandboxDisabled  bool
+	Remote           bool
+	Source           string
 }
 
-func parseRuleParams(scope scope, params *RuleParams) (*ruleDef,
-	error) {
+func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, error) {
 
 	r := &ruleDef{
 		Comment:   params.Comment,
@@ -148,9 +291,33 @@ func parseRuleParams(scope scope, params *RuleParams) (*ruleDef,
 		Variables: make(map[string]*ninjaString),
 	}
 
-	if params.Command == "" {
+	if params.Command == "" && params.Command2.IsEmpty() {
 		return nil, fmt.Errorf("encountered rule params with no command " +
 			"specified")
+	} else if params.Command != "" && !params.Command2.IsEmpty() {
+		cmd2, _, _, _ := params.Command2.getCommandAndDepsAndOrderOnlys(config)
+		return nil, fmt.Errorf("cannot set both Command and Command2 in rule params: %q, %q", params.Command, cmd2)
+	}
+
+	if !params.Command2.IsEmpty() {
+		cmd, deps, orderOnlys, err := params.Command2.getCommandAndDepsAndOrderOnlys(config)
+		if err != nil {
+			return nil, err
+		}
+		params.Command = cmd
+		params.CommandDeps = append(params.CommandDeps, deps...)
+		params.CommandOrderOnly = append(params.CommandOrderOnly, orderOnlys...)
+	}
+
+	if params.CommandDepsTools != nil {
+		for _, hostTool := range params.CommandDepsTools {
+			_, deps, orderOnlys, err := hostTool.GetValueAndDeps(config)
+			if err != nil {
+				return nil, err
+			}
+			params.CommandDeps = append(params.CommandDeps, deps...)
+			params.CommandOrderOnly = append(params.CommandOrderOnly, orderOnlys...)
+		}
 	}
 
 	if r.Pool != nil && !scope.IsPoolVisible(r.Pool) {
@@ -208,6 +375,17 @@ func parseRuleParams(scope scope, params *RuleParams) (*ruleDef,
 		r.Variables["rspfile_content"] = value
 	}
 
+	r.SandboxDisabled = params.SandboxDisabled
+	r.Source = params.Source
+	// sandbox_disabled variable should be written to the ninja file only when
+	// action sandboxing is enabled, to account for the executors that do not
+	// support this variable.
+	if config.(sandboxConfig).IsActionSandboxedBuild() {
+		if params.SandboxDisabled {
+			r.Variables["sandbox_disabled"] = simpleNinjaString("true")
+		}
+	}
+
 	r.CommandDeps, err = parseNinjaStrings(scope, params.CommandDeps)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing CommandDeps param: %s", err)
@@ -216,6 +394,39 @@ func parseRuleParams(scope scope, params *RuleParams) (*ruleDef,
 	r.CommandOrderOnly, err = parseNinjaStrings(scope, params.CommandOrderOnly)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing CommandDeps param: %s", err)
+	}
+
+	remote := false
+	switch params.Remote {
+	case RemoteDisabled:
+		remote = false
+	case RemoteEnabled:
+		remote = true
+	case RemoteEnabledDefault:
+		remote = false
+	default:
+		panic(fmt.Sprintf("unexpected blueprint.RemoteEnabledStatus: %#v", params.Remote))
+	}
+
+	if remote {
+		r.Variables["remote_enabled"] = simpleNinjaString("true")
+		switch params.RemotePlatform {
+		case RemotePlatformDefault:
+			r.Variables["remote_platform_ref"] = simpleNinjaString("default")
+		case RemotePlatformJava16:
+			r.Variables["remote_platform_ref"] = simpleNinjaString("java16")
+		default:
+			return nil, fmt.Errorf("unknown remote platform: %v", params.RemotePlatform)
+		}
+		timeout := 20
+		if params.RemoteTimeout < 0 {
+			return nil, fmt.Errorf("invalid timeout %v: must be >=0", params.RemoteTimeout)
+		}
+		if params.RemoteTimeout > 0 {
+			timeout = params.RemoteTimeout
+		}
+		r.Variables["remote_timeout"] = simpleNinjaString(strconv.Itoa(timeout) + "m")
+		r.Remote = true
 	}
 
 	return r, nil
@@ -415,7 +626,7 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 		implicitOuts        = b.ImplicitOutputs
 		explicitDeps        = b.Inputs
 		implicitDeps        = b.Implicits
-		orderOnlyDeps       = b.OrderOnly
+		orderOnlys          = b.OrderOnly
 		validations         = b.Validations
 		outputStrings       = b.OutputStrings
 		implicitOutStrings  = b.ImplicitOutputStrings
@@ -427,10 +638,10 @@ func (b *buildDef) WriteTo(nw *ninjaWriter, nameTracker *nameTracker) error {
 
 	if b.RuleDef != nil {
 		implicitDeps = append(b.RuleDef.CommandDeps, implicitDeps...)
-		orderOnlyDeps = append(b.RuleDef.CommandOrderOnly, orderOnlyDeps...)
+		orderOnlys = append(b.RuleDef.CommandOrderOnly, orderOnlys...)
 	}
 
-	err := nw.Build(comment, rule, outputs, implicitOuts, explicitDeps, implicitDeps, orderOnlyDeps, validations,
+	err := nw.Build(comment, rule, outputs, implicitOuts, explicitDeps, implicitDeps, orderOnlys, validations,
 		outputStrings, implicitOutStrings, explicitDepStrings,
 		implicitDepStrings, orderOnlyDepStrings.ToSlice(), validationStrings,
 		nameTracker)

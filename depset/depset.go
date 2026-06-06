@@ -23,6 +23,7 @@ import (
 	"unique"
 
 	"github.com/google/blueprint/gobtools"
+	"github.com/google/blueprint/proptools"
 	"github.com/google/blueprint/uniquelist"
 )
 
@@ -129,22 +130,22 @@ func (d DepSet[T]) encodeInternal(c gobtools.EncContext, buf *bytes.Buffer, enco
 	var err error
 	var zeroDepSet DepSet[T]
 	if d == zeroDepSet {
-		return gobtools.EncodeSimple(buf, false)
+		return gobtools.EncodeBool(buf, false)
 	} else {
-		if err = gobtools.EncodeSimple(buf, true); err != nil {
+		if err = gobtools.EncodeBool(buf, true); err != nil {
 			return err
 		}
 	}
 	impl := d.impl()
 	if err = errors.Join(
-		gobtools.EncodeSimple(buf, impl.preorder),
-		gobtools.EncodeSimple(buf, impl.reverse),
-		gobtools.EncodeSimple(buf, int16(impl.order))); err != nil {
+		gobtools.EncodeBool(buf, impl.preorder),
+		gobtools.EncodeBool(buf, impl.reverse),
+		gobtools.EncodeInt16(buf, int16(impl.order))); err != nil {
 		return err
 	}
 
 	dlist := impl.direct.ToSlice()
-	if err = gobtools.EncodeSimple(buf, int32(len(dlist))); err != nil {
+	if err = gobtools.EncodeInt32(buf, int32(len(dlist))); err != nil {
 		return err
 	}
 	for i := 0; i < len(dlist); i++ {
@@ -154,7 +155,7 @@ func (d DepSet[T]) encodeInternal(c gobtools.EncContext, buf *bytes.Buffer, enco
 	}
 
 	tlist := impl.transitive.ToSlice()
-	if err = gobtools.EncodeSimple(buf, int32(len(tlist))); err != nil {
+	if err = gobtools.EncodeInt32(buf, int32(len(tlist))); err != nil {
 		return err
 	}
 	for i := 0; i < len(tlist); i++ {
@@ -216,23 +217,23 @@ func (d *DepSet[T]) DecodeString(c gobtools.EncContext, buf *bytes.Reader) error
 func (d *DepSet[T]) decodeInternal(c gobtools.EncContext, buf *bytes.Reader, decode func(reader *bytes.Reader, value *T) error) error {
 	var err error
 	var valueSet bool
-	if err = gobtools.DecodeSimple[bool](buf, &valueSet); err != nil || !valueSet {
+	if err = gobtools.DecodeBool(buf, &valueSet); err != nil || !valueSet {
 		return err
 	}
 
 	var fromGob depSet[T]
 	var order int16
 	if err = errors.Join(
-		gobtools.DecodeSimple[bool](buf, &fromGob.preorder),
-		gobtools.DecodeSimple[bool](buf, &fromGob.reverse),
-		gobtools.DecodeSimple[int16](buf, &order)); err != nil {
+		gobtools.DecodeBool(buf, &fromGob.preorder),
+		gobtools.DecodeBool(buf, &fromGob.reverse),
+		gobtools.DecodeInt16(buf, &order)); err != nil {
 		return err
 	}
 	fromGob.order = Order(order)
 
 	var dlist []T
 	var dlen int32
-	err = gobtools.DecodeSimple[int32](buf, &dlen)
+	err = gobtools.DecodeInt32(buf, &dlen)
 	if err != nil {
 		return err
 	}
@@ -248,7 +249,7 @@ func (d *DepSet[T]) decodeInternal(c gobtools.EncContext, buf *bytes.Reader, dec
 
 	var tlist []DepSet[T]
 	var tlen int32
-	err = gobtools.DecodeSimple[int32](buf, &tlen)
+	err = gobtools.DecodeInt32(buf, &tlen)
 	if err != nil {
 		return err
 	}
@@ -268,6 +269,42 @@ func (d *DepSet[T]) decodeInternal(c gobtools.EncContext, buf *bytes.Reader, dec
 	fromGob.transitive = uniquelist.Make(tlist)
 	d.handle = unique.Make(fromGob)
 	return err
+}
+
+func boolToByte(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (d DepSet[T]) Hash(hasher *proptools.Hasher, typeName string, hashT func(*proptools.Hasher, T) error) error {
+	var err error
+	var zeroDepSet DepSet[T]
+	hasher.WriteString(fmt.Sprintf(":.depset.DepSet[%s]", typeName))
+	if d == zeroDepSet {
+		hasher.WriteByte(0)
+		return nil
+	}
+	hash := func(hasher1 *proptools.Hasher) error {
+		impl := d.impl()
+		hasher1.WriteString(":.bool")
+		hasher1.WriteByte(boolToByte(impl.preorder))
+		hasher1.WriteString(":.bool")
+		hasher1.WriteByte(boolToByte(impl.reverse))
+		hasher1.WriteString(":depset.Order")
+		hasher1.WriteInt(int(impl.order))
+		if err = impl.direct.Hash(hasher1, typeName, hashT); err != nil {
+			return err
+		}
+
+		hashD := func(hasher2 *proptools.Hasher, v DepSet[T]) error {
+			return v.Hash(hasher2, typeName, hashT)
+		}
+
+		return impl.transitive.Hash(hasher1, typeName, hashD)
+	}
+	return proptools.HashReference(hasher, d, hash)
 }
 
 // New returns an immutable DepSet with the given order, direct and transitive contents.
@@ -430,6 +467,42 @@ func (d DepSet[T]) ToList() []T {
 		slices.Reverse(list)
 	}
 	return list
+}
+
+// SetMinus returns a new DepSet containing elements in the receiver DepSet 'd'
+// that are not present in the 'other' DepSet. The resulting DepSet is "flat"
+// (it has no transitive members) and inherits the traversal order from the receiver 'd'.
+func (d DepSet[T]) SetMinus(other DepSet[T]) DepSet[T] {
+	listA := d.ToList()
+	if len(listA) == 0 {
+		// If the receiver is empty, the result is always an empty DepSet.
+		return DepSet[T]{}
+	}
+
+	// Flatten the 'other' DepSet to a list. If it's empty, we don't need to do any
+	// subtraction, so we can return a new flat DepSet with the receiver's elements.
+	listB := other.ToList()
+	if len(listB) == 0 {
+		return New(d.order(), listA, nil)
+	}
+
+	// Create a map from the 'other' list for efficient lookups.
+	otherElements := make(map[T]bool, len(listB))
+	for _, item := range listB {
+		otherElements[item] = true
+	}
+
+	// Build the result slice by including only the elements from listA that do not
+	// exist in the otherElements map.
+	result := make([]T, 0, len(listA))
+	for _, item := range listA {
+		if _, exists := otherElements[item]; !exists {
+			result = append(result, item)
+		}
+	}
+
+	// Create a new, flat DepSet from the resulting slice with the same order as 'd'.
+	return New(d.order(), result, nil)
 }
 
 // firstUniqueInPlace returns all unique elements of a slice, keeping the first copy of

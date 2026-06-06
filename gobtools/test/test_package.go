@@ -1,10 +1,12 @@
 package test
 
-//go:generate go run ../codegen/gob_gen.go
+//go:generate go run ../codegen
 
 type TypeAlias = []TypeStruct
 
 type TypeIdent TypeStruct
+
+type TypeBasic int
 
 type TypeInterface interface {
 	print(value string) string

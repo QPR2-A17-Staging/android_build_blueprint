@@ -53,7 +53,7 @@ import (
 	"github.com/google/blueprint/uniquelist"
 )
 
-//go:generate go run gobtools/codegen/gob_gen.go
+//go:generate go run ./gobtools/codegen
 
 var ErrBuildActionsNotReady = errors.New("build actions are not ready")
 
@@ -64,6 +64,57 @@ const OutFilePermissions = 0666
 
 const BuildActionsCacheFile = "build_actions.gob"
 const OrderOnlyStringsCacheFile = "order_only_strings.gob"
+
+// sandboxConfig is an interface for config objects that can report if the
+// build is action sandboxed.
+type sandboxConfig interface {
+	IsActionSandboxedBuild() bool
+}
+
+type SandboxedAction struct {
+	Name      string
+	Sandboxed bool
+	Remote    bool
+}
+
+// SandboxMetrics tracks the total number of rules and action sandboxing disabled
+// (i.e. opted-out) rules in action sandboxed builds
+type SandboxMetrics struct {
+	deduper       sync.Map
+	totalRules    int64
+	disabledRules int64
+	actions       []SandboxedAction
+}
+
+func (s *SandboxMetrics) updateSandboxMetrics(name string, def *ruleDef) {
+	if def.Source != "" {
+		if _, ok := s.deduper.LoadOrStore(def.Source, true); ok {
+			return
+		}
+		name = def.Source
+	}
+	s.totalRules += 1
+	if def.SandboxDisabled {
+		s.disabledRules += 1
+	}
+	s.actions = append(s.actions, SandboxedAction{
+		Name:      name,
+		Sandboxed: !def.SandboxDisabled,
+		Remote:    def.Remote,
+	})
+}
+
+func (s *SandboxMetrics) TotalRules() int64 {
+	return s.totalRules
+}
+
+func (s *SandboxMetrics) DisabledRules() int64 {
+	return s.disabledRules
+}
+
+func (s *SandboxMetrics) Actions() []SandboxedAction {
+	return s.actions
+}
 
 // A Context contains all the state needed to parse a set of Blueprints files
 // and generate a Ninja file.  The process of generating a Ninja file proceeds
@@ -139,8 +190,10 @@ type Context struct {
 	// cache deps modified to determine whether cachedSortedModuleGroups needs to be recalculated
 	cachedDepsModified bool
 
-	globs    map[globKey]pathtools.GlobResult
-	globLock sync.Mutex
+	globs syncmap.SyncMap[globKey, globsMapEntry]
+
+	restoredGlobsFromCache map[globKey]pathtools.GlobResult
+	restoredGlobMetrics    pathtools.RestoredGlobsMetrics
 
 	srcDir           string
 	incrementalDBDir string
@@ -180,14 +233,35 @@ type Context struct {
 	// latter will depend on the flag above.
 	incrementalEnabled bool
 
-	buildActionsCache       *BuildActionCache
+	incrementalProviderTest bool
+
+	keyValueStoreCache      *KeyValueStoreCache
 	buildActionsToCacheLock sync.Mutex
 	orderOnlyStringsCache   OrderOnlyStringsCache
 	orderOnlyStrings        syncmap.SyncMap[uniquelist.UniqueList[string], *orderOnlyStringsInfo]
 	incrementalDebugFile    string
 	EncContext              gobtools.EncContext
+	providerValueHashes     []proptools.Hash
 
 	moduleDebugDataChannel chan []byte
+
+	captureBuildParams bool
+
+	// index of the last mutator which uses `CreateModule`.
+	mutatorIndexAfterLastCreateModule int
+
+	// If splitAllVariants is true, all variants will be created upfront rather than on-demand.
+	splitAllVariants bool
+
+	partialAnalysisTargets []string
+
+	mandatoryAnalysisTargets []string
+
+	// When true, findVariant will validate that `A -> B` variant resolution does not
+	// depend on any transitive dependencies of `B`
+	validateNoDepProviderAccessInVariationResolution bool
+
+	sandboxMetrics *SandboxMetrics
 }
 
 type orderOnlyStringsInfo struct {
@@ -324,12 +398,35 @@ func (l moduleList) lastModule() *moduleInfo {
 }
 
 type moduleGroup struct {
-	name      string
-	ninjaName string
+	name string
 
 	modules moduleList
 
 	namespace Namespace
+
+	// A partial copy of moduleInfo at the end of defaults mutator.
+	// common across all variants.
+	coreModuleInfo moduleInfo
+
+	// used for creating on demand variants.
+	variantOnDemandLock sync.Mutex
+
+	// Additional variations supported by this module group that were not
+	// created by Split.
+	supportedVariantsOnDemand map[string]TransitionInfos
+
+	// Map of requested variation map to on-demand variants.
+	// Set to empty at the end of mutator.
+	cachedVariantsOnDemand map[string]*moduleInfo
+
+	// Returns true if this group has been renamed from its original name.
+	renamed bool
+
+	// Indicates the module group is not yet in the build graph.
+	passive bool
+
+	// createdByMutator is true if the module group was created by a mutator.
+	createdByMutator bool
 }
 
 func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
@@ -339,6 +436,182 @@ func (group *moduleGroup) moduleByVariantName(name string) *moduleInfo {
 		}
 	}
 	return nil
+}
+
+// registerSupportedVariants registers the supported variants, but does not create them
+func (group *moduleGroup) registerSupportedVariants(mutatorName string, infos TransitionInfos) {
+	if len(infos) == 0 {
+		return
+	}
+	group.variantOnDemandLock.Lock()
+	defer group.variantOnDemandLock.Unlock()
+	if group.supportedVariantsOnDemand == nil {
+		group.supportedVariantsOnDemand = map[string]TransitionInfos{}
+	}
+	if _, exists := group.supportedVariantsOnDemand[mutatorName]; exists {
+		return
+	}
+	group.supportedVariantsOnDemand[mutatorName] = append(group.supportedVariantsOnDemand[mutatorName], infos...)
+}
+
+// loadOrCreateVariantOnDemand returns an on-demand variant (if supported) or nil.
+// It reruns the completed transitions, applying Outgoing/Incoming transition to resolve the requested variant to a final variant.
+//
+// To reduce duplicate reruns, it stores the results in a map.
+func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, depTag DependencyTag, possibleDeps *moduleGroup, variant variationMap,
+	requestedVariations []Variation, far bool, moduleOutgoingTransitionInfos []TransitionInfo) (*moduleInfo, []error) {
+	createVariantOnDemand := func() (*moduleInfo, []error) {
+		var variantOnDemand *moduleInfo
+		var errs []error
+		if possibleDeps.coreModuleInfo.factory == nil {
+			return variantOnDemand, errs
+		}
+		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
+		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
+		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
+
+		if len(errs) > 0 || onDemandVariantForIncomingTransition.createdOnDemandIncompatible {
+			variantOnDemand = nil
+		} else {
+			variantOnDemand = c.createVariantOnDemand(possibleDeps, onDemandVariantForIncomingTransition.requestedOnDemandVariant.clone())
+			variantOnDemand.requestedOnDemandTransitionInfos = slices.Clone(onDemandVariantForIncomingTransition.requestedOnDemandTransitionInfos)
+		}
+
+		return variantOnDemand, errs
+	}
+
+	if module.group == possibleDeps {
+		// inter-variant dep can cause a deadlock, so always compute.
+		return createVariantOnDemand()
+	}
+
+	var variantSb strings.Builder
+	for _, mutator := range slices.Sorted(maps.Keys(variant.variations)) {
+		variantSb.WriteString("-")
+		variantSb.WriteString(variant.variations[mutator])
+	}
+	for _, mutator := range slices.Sorted(maps.Keys(module.requestedOnDemandVariant.variations)) {
+		variantSb.WriteString("-")
+		variantSb.WriteString(variant.variations[mutator])
+	}
+	for _, oti := range moduleOutgoingTransitionInfos {
+		if oti != nil && oti.Variation() != "" {
+			variantSb.WriteString("-")
+			variantSb.WriteString(oti.Variation())
+		}
+	}
+	for _, rqv := range requestedVariations {
+		variantSb.WriteString("-")
+		variantSb.WriteString(rqv.Mutator)
+		variantSb.WriteString("-")
+		variantSb.WriteString(rqv.Variation)
+	}
+
+	possibleDeps.variantOnDemandLock.Lock()
+	defer possibleDeps.variantOnDemandLock.Unlock()
+	if possibleDeps.cachedVariantsOnDemand == nil {
+		possibleDeps.cachedVariantsOnDemand = make(map[string]*moduleInfo)
+	}
+	// Match found
+	if cached, exists := possibleDeps.cachedVariantsOnDemand[variantSb.String()]; exists {
+		return cached, nil
+	}
+	// No match found
+	variantOnDemand, errs := createVariantOnDemand()
+	possibleDeps.cachedVariantsOnDemand[variantSb.String()] = variantOnDemand
+	return variantOnDemand, errs
+}
+
+// createVariantOnDemand uses group.coreModuleInfo.factory() to create an "empty" variant on demand.
+// `runMutator` will be responsible for populating this variant using cloneLogicModule
+// and creating the dependency edges to this on demand variant.
+func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants variationMap) *moduleInfo {
+	newlogicmodule, newproperties := group.coreModuleInfo.factory()
+	newmodule := &moduleInfo{
+		logicModule:              newlogicmodule,
+		properties:               newproperties,
+		factory:                  group.coreModuleInfo.factory,
+		group:                    group,
+		createdOnDemand:          true,
+		requestedOnDemandVariant: onDemandVariants,
+		relBlueprintsFile:        group.coreModuleInfo.relBlueprintsFile,
+		pos:                      group.coreModuleInfo.pos,
+	}
+	newmodule.createdOnDemandReplaceWith = newmodule
+	newlogicmodule.setInfo(newmodule)
+
+	return newmodule
+}
+
+// Initialize the properties of the on demand variant and
+// re-run the completed mutators on this newly created module.
+func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMutatorIndex, tillMutatorIndex int, p pauseFunc, config interface{}) ([]reverseDep, []error) {
+	// initialize the properties from coreModuleInfo.
+	// Modules created directly from .bp files start initialization from step 0.
+	// Modules spawned by other build modules only initialize from their point of
+	// creation; this prevents running mutators that executed prior to that point.
+	// In both scenarios, the state is restored from the core logic module.
+	if fromMutatorIndex == c.mutatorIndexAfterLastCreateModule || fromMutatorIndex == 0 {
+		newlogicmodule, newproperties := c.cloneLogicModule(&newmodule.group.coreModuleInfo)
+		newlogicmodule.setInfo(newmodule)
+		newmodule.logicModule = newlogicmodule
+		newmodule.properties = newproperties
+	}
+
+	var reverseDeps []reverseDep
+	var errors []error
+
+	for index, mi := range c.mutatorInfo {
+		if index < fromMutatorIndex {
+			continue
+		}
+		if mi.skipRerunOnDemand {
+			if index > c.mutatorIndexAfterLastCreateModule {
+				panic(fmt.Errorf("mutator %s: SkipRerunOnDemand can only be used on mutators that run at or before the partial analysis boundary (index %d, partial boundary %d)",
+					mi.name, mi.index, c.mutatorIndexAfterLastCreateModule))
+			}
+			continue
+		}
+		newmodule.startedMutator = index
+		mctx := &mutatorContext{
+			baseModuleContext: baseModuleContext{
+				context: c,
+				config:  config,
+				module:  newmodule,
+			},
+			mutator:   mi,
+			pauseFunc: p,
+		}
+		if mi.transitionPropagateMutator != nil {
+			mi.transitionPropagateMutator(mctx)
+		} else {
+			mctx.mutator = mi
+			mi.bottomUpMutator(mctx)
+		}
+		newmodule.finishedMutator = index
+		if len(mctx.replace) > 0 || len(mctx.rename) > 0 {
+			panic("TODO (b/448182009): Add support for ReplaceDependency, Rename")
+		}
+
+		reverseDeps = append(reverseDeps, mctx.reverseDeps...)
+
+		// The module has been mutated till the current mutator.
+		// Do not mutate further.
+		if index == tillMutatorIndex {
+			break
+		}
+
+		// Err
+		if newmodule.createdOnDemandIncompatible {
+			break
+		}
+
+		if len(mctx.errs) > 0 {
+			errors = append(errors, mctx.errs...)
+		}
+	}
+
+	return reverseDeps, errors
 }
 
 type moduleInfo struct {
@@ -357,8 +630,9 @@ type moduleInfo struct {
 	properties  []interface{}
 
 	// set during ResolveDependencies
-	missingDeps   []string
-	newDirectDeps []*moduleInfo
+	missingDeps            []string
+	newDirectDeps          []*moduleInfo
+	newOnDemandReverseDeps []reverseDep
 
 	// set during updateDependencies
 	reverseDeps []*moduleInfo
@@ -378,9 +652,8 @@ type moduleInfo struct {
 	// requested by reverse dependencies.  It is updated by reverse dependencies and protected by
 	// incomingTransitionInfosLock.  It is invalid after the TransitionMutator top down mutator has run on
 	// this module.
-	incomingTransitionInfos      map[string]TransitionInfo
-	incomingTransitionInfoHashes map[string]uint64
-	incomingTransitionInfosLock  sync.Mutex
+	incomingTransitionInfos     map[string]TransitionInfo
+	incomingTransitionInfosLock sync.Mutex
 	// splitTransitionInfos and splitTransitionVariations stores the list of TransitionInfo objects, and their
 	// corresponding variations, returned by Split or requested by reverse dependencies.  They are valid after the
 	// TransitionMutator top down mutator has run on this module, and invalid after the bottom up mutator has run.
@@ -396,10 +669,8 @@ type moduleInfo struct {
 	outgoingTransitionCache [][]string
 
 	// set during PrepareBuildActions
-	actionDefs localBuildActions
-
-	providers                  []interface{}
-	providerInitialValueHashes []uint64
+	actionDefs  localBuildActions
+	buildParams *[]BuildParams
 
 	startedMutator  int
 	finishedMutator int
@@ -415,28 +686,65 @@ type moduleInfo struct {
 	cachedName string
 	// cachedString stores the result of Module.String() after the end of GenerateBuildActions for use in ModuleProxy.String().
 	cachedString string
+	// cachedUniqueName stores the result of UniqueName after the end of GenerateBuildActions for use when sorting
+	// modules.
+	cachedUniqueName string
 
-	incrementalInfo
+	moduleIncrementalInfo
+
+	createdOnDemand            bool
+	createdOnDemandReplaceWith *moduleInfo
+
+	requestedOnDemandVariant          variationMap
+	requestedOnDemandTransitionInfos  []TransitionInfo
+	noDepProvidersInVariantResolution bool
+	// Properties used to determine whether a requested on-demand variant can be created.
+	createdOnDemandIncompatible    bool
+	createdOnDemandSupportedSplits []TransitionInfo
+	// Index used for sorting primary and on-demand variants. Special-cased to android's image mutator for now.
+	sortIndex      int
+	newlyActivated bool
+}
+
+type providerInfo struct {
+	providers                  []interface{}
+	providerInitialValueHashes []proptools.Hash
 }
 
 // @auto-generate: gob
 type globResultCache struct {
 	Pattern  string
 	Excludes []string
-	Result   uint64
+	Result   proptools.Hash
 }
 
-type incrementalInfo struct {
-	incrementalRestored bool
-	providersRestored   bool
-	// Whether this module support incremental build.
-	incrementalSupported bool
-	providerRestoreLock  sync.Mutex
-	buildActionCacheKey  *BuildActionCacheKey
-	buildActionInputHash uint64
+func (g *globResultCache) equal(other globResultCache) bool {
+	return g.Result == other.Result && g.Pattern == other.Pattern && slices.Equal(g.Excludes, other.Excludes)
+}
+
+type moduleIncrementalInfo struct {
+	commonIncrementalInfo
+	buildActionInputHash proptools.Hash
 	orderOnlyStrings     []string
 	incrementalDebugInfo []byte
-	globCache            []globResultCache
+
+	// providersHash is the hash of the providers set by this module
+	providersHash proptools.Hash
+	// transitiveProvidersHash is the hash of the providers set by
+	// this module and all transitive dependencies of this module.
+	transitiveProvidersHash proptools.Hash
+}
+
+type commonIncrementalInfo struct {
+	incrementalRestored bool
+	// hasUnrestoredProvider is true when the module has been restored from the cache and the provider
+	// (indexed in the same order as providerRegistry) exists in the cache but has not yet been
+	// restored.
+	hasUnrestoredProvider []atomic.Bool
+	providerRestoreLock   sync.Mutex
+	buildActionCacheKey   *DataCacheKey
+	globCache             []globResultCache
+	providerInfo
 }
 
 type variant struct {
@@ -478,21 +786,26 @@ func (module *moduleInfo) namespace() Namespace {
 	return module.group.namespace
 }
 
-func (module *moduleInfo) ModuleCacheKey() string {
+func (module *moduleInfo) moduleCacheKey() string {
 	variant := module.variant.name
 	if variant == "" {
 		variant = "none"
 	}
 	return calculateFileNameHash(fmt.Sprintf("%s-%s-%s-%s",
-		filepath.Dir(module.relBlueprintsFile), module.Name(), variant, module.typeName))
+		filepath.Dir(module.relBlueprintsFile), module.cachedUniqueName, variant, module.typeName))
+}
+
+// @auto-generate: gob
+type stringHash struct {
+	string
 }
 
 func calculateFileNameHash(name string) string {
-	hash, err := proptools.CalculateHash(name)
+	hash, err := proptools.CalculateHash(stringHash{name})
 	if err != nil {
 		panic(newPanicErrorf(err, "failed to calculate hash for file name: %s", name))
 	}
-	return strconv.FormatUint(hash, 16)
+	return hash.FormatUint(16)
 }
 
 func (c *Context) setModuleTransitionInfo(module *moduleInfo, t *transitionMutatorImpl, info TransitionInfo) {
@@ -596,8 +909,55 @@ type singletonInfo struct {
 	name      string
 	parallel  bool
 
+	// Whether this singleton supports partial analysis.
+	supportsPartial bool
+
+	// TODO: decide which one to keep between supportsPartial and skipPartial.
+	// Whether this singleton should be skipped during partial analysis.
+	skipPartial bool
+
+	// Tool modules this singleton depends on.
+	toolDeps []string
+
 	// set during PrepareBuildActions
-	actionDefs localBuildActions
+	actionDefs                   localBuildActions
+	subninjas                    []string
+	startedGenerateBuildActions  bool
+	finishedGenerateBuildActions bool
+	commonIncrementalInfo
+	// Whether this singleton supports incremental build.
+	incrementalSupported bool
+	// The provider hashes of all the singletons that this singleton might depend on.
+	// These values are calculated before calling the GenerateBuildAction of the current
+	// singleton, and combined with the hashes of all the module providers that this
+	// singleton might depend on, we can decide if the input of the GenerateBuildAction
+	// has any change, and skip the execution of it if there is no change.
+	providerValueHashes []proptools.Hash
+}
+
+type SingletonHandle interface {
+	SupportsPartial() SingletonHandle
+	SkipPartial() SingletonHandle
+	AddToolDeps(tools ...string) SingletonHandle
+}
+
+type singletonHandle struct {
+	info *singletonInfo
+}
+
+func (h *singletonHandle) SupportsPartial() SingletonHandle {
+	h.info.supportsPartial = true
+	return h
+}
+
+func (h *singletonHandle) SkipPartial() SingletonHandle {
+	h.info.skipPartial = true
+	return h
+}
+
+func (h *singletonHandle) AddToolDeps(tools ...string) SingletonHandle {
+	h.info.toolDeps = append(h.info.toolDeps, tools...)
+	return h
 }
 
 type mutatorInfo struct {
@@ -614,6 +974,8 @@ type mutatorInfo struct {
 	usesCreateModule        bool
 	mutatesDependencies     bool
 	mutatesGlobalState      bool
+	prePartial              bool
+	skipRerunOnDemand       bool
 }
 
 func newContext() *Context {
@@ -623,7 +985,6 @@ func newContext() *Context {
 		EventHandler:          &eventHandler,
 		moduleFactories:       make(map[string]ModuleFactory),
 		nameInterface:         NewSimpleNameInterface(),
-		globs:                 make(map[globKey]pathtools.GlobResult),
 		fs:                    pathtools.OsFs,
 		includeTags:           &IncludeTags{},
 		sourceRootDirs:        &SourceRootDirs{},
@@ -736,19 +1097,23 @@ type SingletonFactory func() Singleton
 // The singleton type names given here must be unique for the context.  The
 // factory function should be a named function so that its package and name can
 // be included in the generated Ninja file for debugging purposes.
-func (c *Context) RegisterSingletonType(name string, factory SingletonFactory, parallel bool) {
+func (c *Context) RegisterSingletonType(name string, factory SingletonFactory, parallel bool) SingletonHandle {
 	for _, s := range c.singletonInfo {
 		if s.name == name {
 			panic(fmt.Errorf("singleton %q is already registered", name))
 		}
 	}
 
-	c.singletonInfo = append(c.singletonInfo, &singletonInfo{
+	info := &singletonInfo{
 		factory:   factory,
 		singleton: factory(),
 		name:      name,
 		parallel:  parallel,
-	})
+	}
+
+	c.singletonInfo = append(c.singletonInfo, info)
+
+	return &singletonHandle{info}
 }
 
 func (c *Context) SetNameInterface(i NameInterface) {
@@ -767,6 +1132,10 @@ func (c *Context) SetIncrementalEnabled(incremental bool) {
 	c.incrementalEnabled = incremental
 }
 
+func (c *Context) SetIncrementalProviderTest(test bool) {
+	c.incrementalProviderTest = test
+}
+
 func (c *Context) GetIncrementalEnabled() bool {
 	return c.incrementalEnabled
 }
@@ -775,12 +1144,46 @@ func (c *Context) SetIncrementalDebugFile(file string) {
 	c.incrementalDebugFile = file
 }
 
+func (c *Context) SetPartialAnalysisTargets(targets string) {
+	rawSlice := strings.Split(strings.TrimSpace(targets), ",")
+	for _, item := range rawSlice {
+		cleanItem := strings.TrimSpace(item)
+		if cleanItem != "" {
+			c.partialAnalysisTargets = append(c.partialAnalysisTargets, cleanItem)
+		}
+	}
+}
+
+func (c *Context) SetMandatoryAnalysisTargets(targets []string) {
+	c.mandatoryAnalysisTargets = targets
+}
+
+func (c *Context) GetPartialAnalysisTargets() []string {
+	return c.partialAnalysisTargets
+}
+
+func (c *Context) GetSplitAllVariants() bool {
+	return c.splitAllVariants
+}
+
+func (c *Context) SetSplitAllVariants(s bool) {
+	c.splitAllVariants = s
+}
+
+func (c *Context) GetValidateNoDepProviderAccessInVariantResolution() bool {
+	return c.validateNoDepProviderAccessInVariationResolution
+}
+
+func (c *Context) SetValidateNoDepProviderAccessInVariantResolution(v bool) {
+	c.validateNoDepProviderAccessInVariationResolution = v
+}
+
 func (c *Context) CacheAllBuildActions(soongOutDir string) (err error) {
 	if err := cacheEncData(c, soongOutDir, OrderOnlyStringsCacheFile, &c.orderOnlyStringsCache); err != nil {
 		return err
 	}
 	defer func() {
-		err = errors.Join(err, c.buildActionsCache.close())
+		err = errors.Join(err, c.keyValueStoreCache.close())
 	}()
 	err = c.EncContext.EncodeReferences()
 	return err
@@ -795,8 +1198,7 @@ func cacheEncData(ctx *Context, soongOutDir string, fileName string, data gobtoo
 }
 
 func writeToCache(ctx *Context, soongOutDir string, fileName string, buf *bytes.Buffer) error {
-	file, err := ctx.fs.OpenFile(filepath.Join(ctx.SrcDir(), soongOutDir, fileName),
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC, OutFilePermissions)
+	file, err := pathtools.OpenWithTruncateOnClose(ctx.fs, filepath.Join(ctx.SrcDir(), soongOutDir, fileName))
 	if err != nil {
 		return err
 	}
@@ -967,6 +1369,12 @@ type MutatorHandle interface {
 	// adjacent mutators into a single mutator pass.
 	MutatesGlobalState() MutatorHandle
 
+	PrePartial() MutatorHandle
+
+	// SkipRerunOnDemand marks the mutator as one that should be skipped during
+	// rerunMutatorsOnVariantOnDemand.
+	SkipRerunOnDemand() MutatorHandle
+
 	setTransitionMutator(impl *transitionMutatorImpl) MutatorHandle
 }
 
@@ -997,6 +1405,16 @@ func (mutator *mutatorInfo) MutatesDependencies() MutatorHandle {
 
 func (mutator *mutatorInfo) MutatesGlobalState() MutatorHandle {
 	mutator.mutatesGlobalState = true
+	return mutator
+}
+
+func (mutator *mutatorInfo) PrePartial() MutatorHandle {
+	mutator.prePartial = true
+	return mutator
+}
+
+func (mutator *mutatorInfo) SkipRerunOnDemand() MutatorHandle {
+	mutator.skipRerunOnDemand = true
 	return mutator
 }
 
@@ -1233,7 +1651,7 @@ loop:
 		case newErrs := <-errsCh:
 			errs = append(errs, newErrs...)
 		case module := <-moduleCh:
-			newErrs := c.addModule(module.moduleInfo)
+			newErrs := c.addModule(module.moduleInfo, false)
 			hookDeps = append(hookDeps, module.deps...)
 			if module.added != nil {
 				module.added <- struct{}{}
@@ -1256,6 +1674,8 @@ loop:
 			}
 		}
 	}
+
+	sort.Strings(hookDeps)
 
 	deps = append(deps, hookDeps...)
 	return deps, errs
@@ -1320,8 +1740,7 @@ func (c *Context) WalkBlueprintsFiles(rootDir string, filePaths []string,
 		blueprintsSet[blueprint.fileName] = true
 		activeCount++
 		deps = append(deps, blueprint.fileName)
-		visitorWaitGroup.Add(1)
-		go func() {
+		visitorWaitGroup.Go(func() {
 			file, blueprints, deps, errs := c.openAndParse(blueprint.fileName, blueprint.Scope, rootDir,
 				&blueprint)
 			if len(errs) > 0 {
@@ -1347,8 +1766,7 @@ func (c *Context) WalkBlueprintsFiles(rootDir string, filePaths []string,
 			if blueprint.doneVisiting != nil {
 				close(blueprint.doneVisiting)
 			}
-			visitorWaitGroup.Done()
-		}()
+		})
 	}
 
 	foundParseableBlueprint := func(blueprint fileParseContext) {
@@ -1901,7 +2319,7 @@ func processModuleDef(moduleDef *parser.Module,
 	return module, nil
 }
 
-func (c *Context) addModule(module *moduleInfo) []error {
+func (c *Context) addModule(module *moduleInfo, createdByMutator bool) []error {
 	name := module.logicModule.Name()
 	if name == "" {
 		return []error{
@@ -1913,8 +2331,9 @@ func (c *Context) addModule(module *moduleInfo) []error {
 	}
 
 	group := &moduleGroup{
-		name:    name,
-		modules: moduleList{module},
+		name:             name,
+		modules:          moduleList{module},
+		createdByMutator: createdByMutator,
 	}
 	module.group = group
 	namespace, errs := c.nameInterface.NewModule(
@@ -1961,7 +2380,9 @@ func coalesceMutators(mutators []*mutatorInfo) [][]*mutatorInfo {
 			!m.usesReverseDependencies &&
 			!m.usesRename &&
 			!m.mutatesGlobalState &&
-			!m.mutatesDependencies
+			!m.mutatesDependencies &&
+			// No mix of pre partial marker mutator with others.
+			!m.prePartial
 	}
 
 	for _, mutator := range mutators {
@@ -1992,12 +2413,6 @@ func (c *Context) resolveDependencies(ctx context.Context, config interface{}) (
 		if len(errs) > 0 {
 			return
 		}
-
-		c.BeginEvent("clone_modules")
-		if !c.SkipCloneModulesAfterMutators {
-			c.cloneModules()
-		}
-		defer c.EndEvent("clone_modules")
 
 		c.dependenciesReady = true
 	})
@@ -2036,8 +2451,18 @@ func blueprintDepsMutator(ctx BottomUpMutatorContext) {
 // and applies the OutgoingTransition and IncomingTransition methods of each completed TransitionMutator to
 // modify the requested variation.  It finds a variant that existed before the TransitionMutator ran that is
 // a subset of the requested variant to use as the module context for IncomingTransition.
+//
+// for onDemand: true, a copy of the dependency will be created on demand and used as the context
+// for IncomingTransition.
 func (c *Context) applyTransitions(config any, module *moduleInfo, depTag DependencyTag, group *moduleGroup, variant variationMap,
-	requestedVariations []Variation, far bool) (variationMap, []error) {
+	requestedVariations []Variation, far bool, onDemandMatchingVariant *moduleInfo) (variationMap, []TransitionInfo, []error) {
+	// Initialize some variables that will be used to manage IncomingTransition context of on demand variants.
+	onDemandFromMutatorIndex := 0
+	if group.createdByMutator {
+		onDemandFromMutatorIndex = c.mutatorIndexAfterLastCreateModule
+	}
+
+	var moduleOutgoingTransitionInfos []TransitionInfo
 	for _, transitionMutator := range c.transitionMutators[:c.completedTransitionMutators] {
 		explicitlyRequested := slices.ContainsFunc(requestedVariations, func(variation Variation) bool {
 			return variation.Mutator == transitionMutator.name
@@ -2046,12 +2471,30 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 		var outgoingTransitionInfo TransitionInfo
 		if explicitlyRequested {
 			sourceVariation := variant.get(transitionMutator.name)
-			outgoingTransitionInfo = transitionMutator.mutator.TransitionInfoFromVariation(sourceVariation)
+			var err error
+			outgoingTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(sourceVariation)
+			if err != nil {
+				panic(err)
+			}
 		} else {
 			// Apply the outgoing transition if it was not explicitly requested.
 			var srcTransitionInfo TransitionInfo
 			if (!far || transitionMutator.neverFar) && len(module.transitionInfos) > transitionMutator.index {
 				srcTransitionInfo = module.transitionInfos[transitionMutator.index]
+			}
+			if (!far || transitionMutator.neverFar) && srcTransitionInfo == nil && module.createdOnDemand {
+				if transitionMutator.index < len(module.requestedOnDemandTransitionInfos) && module.requestedOnDemandTransitionInfos[transitionMutator.index] != nil {
+					srcTransitionInfo = module.requestedOnDemandTransitionInfos[transitionMutator.index]
+				} else {
+					variation := module.requestedOnDemandVariant.get(transitionMutator.name)
+					if variation != "" {
+						var err error
+						srcTransitionInfo, err = transitionMutator.mutator.TransitionInfoFromVariation(variation)
+						if err != nil {
+							panic(err)
+						}
+					}
+				}
 			}
 			ctx := outgoingTransitionContextPool.Get()
 			*ctx = outgoingTransitionContextImpl{
@@ -2063,8 +2506,9 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			outgoingTransitionContextPool.Put(ctx)
 			ctx = nil
 			if len(errs) > 0 {
-				return variationMap{}, errs
+				return variationMap{}, moduleOutgoingTransitionInfos, errs
 			}
+			moduleOutgoingTransitionInfos = append(moduleOutgoingTransitionInfos, outgoingTransitionInfo)
 		}
 
 		earlierVariantCreatingMutators := c.transitionMutatorNames[:transitionMutator.index]
@@ -2080,6 +2524,26 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			}
 		}
 
+		if onDemandMatchingVariant != nil {
+			// Mutate the onDemand variant through a moving window,
+			// from the previous transition mutator to the current transition mutator.
+			// This variant can then be used as the context for the IncomingTransition.
+			matchingInputVariant = onDemandMatchingVariant
+			if outgoingTransitionInfo != nil {
+				if onDemandMatchingVariant.requestedOnDemandVariant.variations == nil {
+					onDemandMatchingVariant.requestedOnDemandVariant.variations = make(map[string]string)
+				}
+				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = outgoingTransitionInfo.Variation()
+			}
+
+			// Rerun till propagate mutator handle of the Transition mutator.
+			// transitionMutator.mutatorIndex corresponds to mutate.
+			// transitionMutator.mutatorIndex-1 corresponds to bottomUp handle of the transition mutator
+			// transitionMutator.mutatorIndex-2 (inclusive) corresponds to propagate mutator handle of the transition mutator
+			c.rerunMutatorsOnVariantOnDemand(onDemandMatchingVariant, onDemandFromMutatorIndex, transitionMutator.mutatorIndex-2, nil, config)
+			onDemandFromMutatorIndex = transitionMutator.mutatorIndex - 1
+		}
+
 		if matchingInputVariant != nil {
 			// Apply the incoming transition.
 			ctx := incomingTransitionContextPool.Get()
@@ -2093,13 +2557,39 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			incomingTransitionContextPool.Put(ctx)
 			ctx = nil
 			if len(errs) > 0 {
-				return variationMap{}, errs
+				return variationMap{}, moduleOutgoingTransitionInfos, errs
 			}
 			variation := ""
 			if finalTransitionInfo != nil {
 				variation = finalTransitionInfo.Variation()
 			}
 			variant.set(transitionMutator.name, variation)
+			// For on-demand variants, check if requested variation can be supported by `SplitOnDemand`.
+			if onDemandMatchingVariant != nil && variation == "" {
+				onDemandMatchingVariant.requestedOnDemandVariant.delete(transitionMutator.name)
+			} else if onDemandMatchingVariant != nil {
+				if len(onDemandMatchingVariant.requestedOnDemandTransitionInfos) == 0 {
+					onDemandMatchingVariant.requestedOnDemandTransitionInfos = make([]TransitionInfo, len(c.transitionMutators))
+				}
+				onDemandMatchingVariant.requestedOnDemandTransitionInfos[transitionMutator.index] = finalTransitionInfo
+
+				// Rerun till Mutate of the Transition mutator
+				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = variation
+				c.rerunMutatorsOnVariantOnDemand(onDemandMatchingVariant, onDemandFromMutatorIndex, transitionMutator.mutatorIndex, nil, config)
+				onDemandFromMutatorIndex = transitionMutator.mutatorIndex + 1
+				found := false
+				for _, split := range onDemandMatchingVariant.createdOnDemandSupportedSplits {
+					if split.Variation() == variation || split.MatchesAny() {
+						found = true
+						break
+					}
+				}
+				if !found {
+					onDemandMatchingVariant.createdOnDemandIncompatible = true
+					return variant, moduleOutgoingTransitionInfos, nil
+				}
+				onDemandMatchingVariant.createdOnDemandSupportedSplits = nil // reset for next transition mutator check.
+			}
 		}
 
 		if (matchingInputVariant == nil && !explicitlyRequested) || variant.get(transitionMutator.name) == "" {
@@ -2109,22 +2599,30 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 		}
 	}
 
-	return variant, nil
+	return variant, moduleOutgoingTransitionInfos, nil
 }
 
 func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyTag,
-	possibleDeps *moduleGroup, requestedVariations []Variation, far bool, reverse bool) (*moduleInfo, variationMap, []error) {
+	possibleDeps *moduleGroup, requestedVariations []Variation, far bool, reverse bool, mutatorIndex int) (*moduleInfo, variationMap, []error) {
 
 	// We can't just append variant.Variant to module.dependencyVariant.variantName and
 	// compare the strings because the result won't be in mutator registration order.
 	// Create a new map instead, and then deep compare the maps.
 	var newVariant variationMap
 	if !far {
-		newVariant = module.variant.variations.clone()
+		if module.createdOnDemand {
+			newVariant = module.requestedOnDemandVariant.clone()
+		} else {
+			newVariant = module.variant.variations.clone()
+		}
 	} else {
+		variations := module.variant.variations
+		if module.createdOnDemand {
+			variations = module.requestedOnDemandVariant
+		}
 		for _, transitionMutator := range c.transitionMutators {
 			if transitionMutator.neverFar {
-				newVariant.set(transitionMutator.name, module.variant.variations.get(transitionMutator.name))
+				newVariant.set(transitionMutator.name, variations.get(transitionMutator.name))
 			}
 		}
 	}
@@ -2132,9 +2630,12 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 		newVariant.set(v.Mutator, v.Variation)
 	}
 
+	newVariantBeforeTransitions := newVariant.clone()
+	var moduleOutgoingTransitionInfos []TransitionInfo
+
 	if !reverse {
 		var errs []error
-		newVariant, errs = c.applyTransitions(config, module, depTag, possibleDeps, newVariant, requestedVariations, far)
+		newVariant, moduleOutgoingTransitionInfos, errs = c.applyTransitions(config, module, depTag, possibleDeps, newVariant, requestedVariations, far, nil)
 		if len(errs) > 0 {
 			return nil, variationMap{}, errs
 		}
@@ -2160,7 +2661,14 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	var foundDep *moduleInfo
 	bestDivergence := math.MaxInt
 	for _, m := range possibleDeps.modules {
-		if match, divergence := check(m.variant.variations); match && divergence < bestDivergence {
+		if m == module {
+			continue
+		}
+		variations := m.variant.variations
+		if m.createdOnDemand {
+			variations = m.requestedOnDemandVariant
+		}
+		if match, divergence := check(variations); match && divergence < bestDivergence {
 			foundDep = m
 			bestDivergence = divergence
 			if !far {
@@ -2170,9 +2678,46 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 		}
 	}
 
+	// Add a validation to check that the variants in `possibleDeps` did not use any of its own dependencies
+	// to determine which variant should be selected as `foundDep`.
+	// This validation exists to ensure that findVariant returns the same result with frontloaded and on-demand
+	// variant creation.
+	// TODO: This validation is currently not supported for all cases.
+	validationSupported := !possibleDeps.renamed &&
+		foundDep != nil && foundDep.createdBy == nil &&
+		mutatorIndex > c.mutatorIndexAfterLastCreateModule &&
+		possibleDeps.coreModuleInfo.factory != nil &&
+		len(possibleDeps.supportedVariantsOnDemand) > 0
+	if validationSupported &&
+		c.GetValidateNoDepProviderAccessInVariantResolution() {
+		validationVariant := c.createVariantOnDemand(possibleDeps, newVariantBeforeTransitions)
+		validationVariant.noDepProvidersInVariantResolution = true
+		if validationVariant.requestedOnDemandVariant.variations == nil {
+			validationVariant.requestedOnDemandVariant = variationMap{}
+		}
+		variantNoDepProviders, _, errs := c.applyTransitions(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, validationVariant)
+		if !foundDep.variant.variations.equal(variantNoDepProviders) || len(errs) > 0 {
+			panic(fmt.Sprintf("Detected usage of direct dependency providers in determining variant of %s. Variant with dep providers %s, variant without dep providers %s\n",
+				foundDep,
+				foundDep.variant.variations,
+				variantNoDepProviders,
+			))
+		}
+	}
+
+	if foundDep == nil { // Check if the dependency can be created on-demand.
+		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos); variantOnDemand != nil {
+			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
+			foundDep.requestedOnDemandTransitionInfos = slices.Clone(variantOnDemand.requestedOnDemandTransitionInfos)
+			foundDep.finishedMutator = mutatorIndex
+			newVariant = variantOnDemand.requestedOnDemandVariant.clone()
+		} else {
+			return nil, newVariant, errs
+		}
+	}
+
 	return foundDep, newVariant, nil
 }
-
 func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
 	tag DependencyTag, depName string, far bool) (*moduleInfo, []error) {
 	if _, ok := tag.(BaseDependencyTag); ok {
@@ -2184,7 +2729,7 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 		return nil, c.discoveredMissingDependencies(module, depName, variationMap{})
 	}
 
-	foundDep, newVariant, errs := c.findVariant(config, module, tag, possibleDeps, variations, far, false)
+	foundDep, newVariant, errs := c.findVariant(config, module, tag, possibleDeps, variations, far, false, mutator.index)
 	if errs != nil {
 		return nil, errs
 	}
@@ -2208,6 +2753,11 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 			Err: fmt.Errorf("%q depends on itself", depName),
 			Pos: module.pos,
 		}}
+	}
+	if foundDep.createdOnDemand {
+		// `runMutator` will create the dependency edges, deduping on demand variants if necessary.
+		// Also, defer the beforeInModuleList check to the end of runMutator.
+		return foundDep, nil
 	}
 	// AddVariationDependency allows adding a dependency on itself, but only if
 	// that module is earlier in the module list than this one, since we always
@@ -2299,7 +2849,14 @@ func (bottomUpVisitorImpl) propagate(module *moduleInfo) []*moduleInfo {
 type topDownVisitorImpl struct{}
 
 func (topDownVisitorImpl) waitCount(module *moduleInfo) int {
-	return len(module.reverseDeps)
+	// No need to wait for the passive rdeps to finish.
+	cnt := 0
+	for _, d := range module.reverseDeps {
+		if !d.group.passive {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (topDownVisitorImpl) propagate(module *moduleInfo) []*moduleInfo {
@@ -2439,7 +2996,9 @@ func (worker *parallelVisitWorker) runQueue(queue []*moduleInfo) bool {
 		// on propagation order, and add them to the queue if they are
 		// ready to start.
 		for _, module := range worker.order.propagate(worker.current) {
-			if module.waitingCount.Add(-1) == 0 {
+			// Don't schedule passive one even if all its dependencies run, this is to
+			// avoid running the passive rdeps that are not in the build graph.
+			if module.waitingCount.Add(-1) == 0 && !module.group.passive {
 				worker.unblocked = append(worker.unblocked, module)
 			}
 		}
@@ -2525,6 +3084,13 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	pausedWorkers := 0 // Number of workers that are waiting on an unpause channel
 	workers := 0       // Total number of spawned workers.
 
+	hung := make(map[*moduleInfo]bool)
+	// Modules that are added from unblocked response or newly activated
+	// block can cause the same module being added more than once, this map is to
+	// track those modules and prevent it from happening. This should performance
+	// better than using a lock to avoid the duplicated requests from the beginning.
+	inQueue := make(map[*moduleInfo]bool)
+
 	cancel := false // will be set when any worker returns an error.
 
 	var queue []*moduleInfo           // The list of modules that are ready to be sent to workers.
@@ -2549,17 +3115,32 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 	}
 
 	toVisit := 0
+	// Initialize waitingCount for each module based on the visit order.
+	// Modules with a waitingCount of 0 are added to the initial queue if they are not passive.
+	// Passive modules are included in dependency counts but are not scheduled initially.
+	// They can only become active and be scheduled if an active module adds a dependency on them
+	// during the parallelVisit process.
+	//
+	// This logic relies on the assumption that active modules do not have passive transitive
+	// dependencies at the start of parallelVisit. This ensures:
+	// 1. Active modules have a correct initial waitingCount, and can run as usual.
+	// 2. Passive modules, if activated later, will also have a correct waitingCount
+	//    reflecting their dependencies, and can run once those dependencies run.
+	// If an active module started with a passive dependency, the passive module would never be queued,
+	// potentially causing deadlocks.
 
-	// Initialize waitingCount on each module with the number of modules that need to complete before it can run.
-	// Add any modules whose waitingCount is 0 to the initial queue of ready modules.
 	for module := range moduleIter {
-		toVisit++
+		if module.group.passive {
+			panic(fmt.Errorf("trying to schedule passive module: %s", module))
+		}
 		waitingCount := order.waitCount(module)
 		module.waitingCount.Store(int32(waitingCount))
 		if waitingCount == 0 {
 			queue = append(queue, module)
 			queuedModules++
 		}
+		toVisit++
+		hung[module] = true
 	}
 	queue = slices.Grow(queue, toVisit-len(queue))
 
@@ -2625,6 +3206,7 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 		visited += len(response.done)
 		activeModules -= len(response.done)
 		for _, doneModule := range response.done {
+			delete(hung, doneModule)
 			// Mark this module as done.  Nothing else should be updating waitingCount, so a single attempt
 			// at CompareAndSwap should always succeed.  This is the only location that will ever update
 			// waitingCount from 0 to -1, and once it is -1 it will never be changed for the rest of this
@@ -2640,10 +3222,13 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 			}
 		}
 
-		if len(response.unblocked) > 0 {
+		for _, m := range response.unblocked {
 			// Add any modules that were made ready to the queue.
-			queuedModules += len(response.unblocked)
-			queue = append(queue, response.unblocked...)
+			if !inQueue[m] {
+				queuedModules++
+				queue = append(queue, m)
+				inQueue[m] = true
+			}
 		}
 
 		// Re-queue any returned modules.
@@ -2655,9 +3240,10 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 
 		// Handle a requested pause.
 		if response.pause.paused != nil {
+			until := response.pause.until
 			// This goroutine is the only one that can set waitingCount to -1, so reading it here does not
 			// race with updating pauseMap if the value is not yet -1.
-			if response.pause.until.waitingCount.Load() == -1 {
+			if until.waitingCount.Load() == -1 {
 				// Module being paused for is already finished, resume immediately.
 				// activeWorkers was decremented above when the response was received,
 				// re-increment it as it is going to resume.
@@ -2665,9 +3251,18 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 				close(response.pause.unpause)
 			} else {
 				// Register for unpausing.
-				pauseMap[response.pause.until] = append(pauseMap[response.pause.until], response.pause)
+				pauseMap[until] = append(pauseMap[until], response.pause)
 				pausedWorkers++
 				activeModules--
+				// If a dependency is created on demand, add it to the queue for processing.
+				// The main coordinator goroutine will be responsible for deduping on demand variant
+				// requested from multiple rdeps.
+				if _, exists := hung[response.pause.until]; !exists && response.pause.until.createdOnDemand {
+					queue = append(queue, response.pause.until)
+					toVisit++
+					hung[response.pause.until] = true
+					queuedModules++
+				}
 			}
 		}
 
@@ -2786,11 +3381,44 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
 		// Invariant check: if there was no dependency cycle and no cancellation every module
 		// should have been visited.
 		if visited != toVisit {
-			panic(fmt.Errorf("parallelVisit ran %d visitors, expected %d", visited, toVisit))
+			panic(fmt.Errorf("parallelVisit ran %d visitors, expected %d. Unvisited modules map: %v. Try rebuilding with SOONG_SPLIT_ALL_VARIANTS=true. Please file a go/soong-bug if build is successful with the environment variable.", visited, toVisit, hung))
 		}
 	}
 
 	return nil
+}
+
+// Simplified version of Context.walkDeps that is used to activate the passive modules
+// inside a module's transitive closure.
+func visitDeps(topModule *moduleInfo, visit func(depInfo, *moduleInfo) bool) {
+	visited := make(map[*moduleInfo]bool)
+	var visiting *moduleInfo
+
+	defer func() {
+		if r := recover(); r != nil {
+			panic(newPanicErrorf(r, "visitDeps(%s, %s) for dependency %s",
+				topModule, funcName(visit), visiting))
+		}
+	}()
+
+	var walk func(module *moduleInfo)
+	walk = func(module *moduleInfo) {
+		for _, dep := range module.directDeps {
+			if !visited[dep.module] {
+				visiting = dep.module
+				recurse := true
+				if visit != nil {
+					recurse = visit(dep, module)
+				}
+				if recurse && !visited[dep.module] {
+					walk(dep.module)
+					visited[dep.module] = true
+				}
+			}
+		}
+	}
+
+	walk(topModule)
 }
 
 func cycleError(cycle []*moduleInfo) (errs []error) {
@@ -2925,19 +3553,20 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
 		// TODO(b/356414070): Revisit this logic once we have a clearer picture about
 		// how the incremental build pieces fit together.
 		if c.GetIncrementalEnabled() {
-			if c.buildActionsCache == nil {
-				c.buildActionsCache = &BuildActionCache{}
+			if c.keyValueStoreCache == nil {
+				c.keyValueStoreCache = &KeyValueStoreCache{}
 				dbPath := filepath.Join(c.SrcDir(), c.IncrementalDBDir())
-				// Remove all the cached data from the key-value store for a full build.
+				// Remove gob files and all the cached data from the key-value store for a full build.
 				if !c.GetIncrementalAnalysis() {
-					if err := c.buildActionsCache.reset(c, dbPath); err != nil {
+					err := errors.Join(c.keyValueStoreCache.reset(c, dbPath), c.fs.Remove(filepath.Join(dbPath, OrderOnlyStringsCacheFile)))
+					if err != nil {
 						panic(fmt.Errorf("error resetting incremental db: %w", err))
 					}
 				}
-				if err := c.buildActionsCache.open(dbPath); err != nil {
+				if err := c.keyValueStoreCache.open(dbPath); err != nil {
 					panic(fmt.Errorf("error opening incremental db: %w", err))
 				}
-				c.EncContext = gobtools.NewEncContext(c.buildActionsCache.referencesDb)
+				c.EncContext = gobtools.NewEncContext(c.keyValueStoreCache.referencesDb)
 			}
 
 			for _, p := range packageContexts {
@@ -2974,15 +3603,26 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
 			deps = append(deps, extraDeps...)
 		}
 
+		if !c.GetSplitAllVariants() {
+			// No more depenedencies can be requested at this stage.
+			// Unset coreModuleInfo to reduce memory usage.
+			emptyModuleInfo := moduleInfo{}
+			for _, g := range c.moduleGroups {
+				g.coreModuleInfo = emptyModuleInfo
+			}
+		}
+
 		var depsModules []string
 		depsModules, errs = c.generateModuleBuildActions(config, c.liveGlobals)
 		if len(errs) > 0 {
 			return
 		}
 
+		c.BeginEvent("gc")
 		pprof.Do(c.Context, pprof.Labels("blueprint", "GC"), func(ctx context.Context) {
 			runtime.GC()
 		})
+		c.EndEvent("gc")
 
 		var depsSingletons []string
 		depsSingletons, errs = c.generateSingletonBuildActions(config, c.singletonInfo, c.liveGlobals)
@@ -3029,7 +3669,99 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 	c.finishedMutators = make([]bool, len(c.mutatorInfo))
 
 	pprof.Do(ctx, pprof.Labels("blueprint", "runMutators"), func(ctx context.Context) {
+		mutatorIndexAfterLastCreateModule := -1
+		mutatorIndexPartialAnalysis := -1
+		for i := len(mutatorGroups) - 1; i >= 0; i-- {
+			if mutatorIndexAfterLastCreateModule == -1 && mutatorGroups[i][0].usesCreateModule {
+				mutatorIndexAfterLastCreateModule = mutatorGroups[i][0].index
+			}
+			if mutatorIndexPartialAnalysis == -1 && mutatorGroups[i][0].prePartial {
+				mutatorIndexPartialAnalysis = mutatorGroups[i][0].index
+			}
+		}
+
+		// Make sure the partial index is greater than the last create index.
+		if mutatorIndexPartialAnalysis >= 0 &&
+			mutatorIndexAfterLastCreateModule > mutatorIndexPartialAnalysis {
+			panic(fmt.Sprintf("the partial analysis index is before the last mutator that creates modules: %d %d",
+				mutatorIndexAfterLastCreateModule, mutatorIndexPartialAnalysis))
+		}
+		// Some tests rely on c.mutatorIndexPartialAnalysis to be 0 since they don't set the
+		// UsesCreate explicitly.
+		if mutatorIndexPartialAnalysis >= 0 {
+			c.mutatorIndexAfterLastCreateModule = mutatorIndexPartialAnalysis
+		}
+
 		for _, mutatorGroup := range mutatorGroups {
+			// Initialize the build graph after the prepartial mutator which will store the core module info.
+			if mutatorGroup[0].index == c.mutatorIndexAfterLastCreateModule+1 && len(c.partialAnalysisTargets) > 0 {
+				targetMap := make(map[string]bool, len(c.partialAnalysisTargets))
+				for _, t := range c.partialAnalysisTargets {
+					targetMap[t] = false
+				}
+				supportMap := make(map[string]bool)
+				for _, s := range c.mandatoryAnalysisTargets {
+					supportMap[s] = true
+				}
+				for _, sinfo := range c.singletonInfo {
+					if !sinfo.skipPartial {
+						for _, t := range sinfo.toolDeps {
+							supportMap[t] = true
+						}
+					}
+				}
+				foundCount := 0
+				var requested []*moduleInfo
+				for _, m := range c.moduleGroups {
+					// Use the module name from blueprint file to identify all the decorated
+					// modules such as "prebuilt_" and "_sysprop_library".
+					baseName := m.coreModuleInfo.logicModule.BaseModuleName()
+					if alreadyFound, isTarget := targetMap[baseName]; isTarget {
+						m.passive = false
+						requested = append(requested, m.modules...)
+						if !alreadyFound {
+							targetMap[baseName] = true
+							foundCount++
+						}
+						// TODO(b/514722897): remove this workaround for prebuilt modules.
+					} else if supportMap[m.name] || strings.HasPrefix(m.name, "prebuilt_") {
+						m.passive = false
+						requested = append(requested, m.modules...)
+					} else {
+						m.passive = true
+					}
+				}
+
+				if foundCount < len(targetMap) {
+					notFound := make([]string, 0, len(targetMap)-foundCount)
+					for target, found := range targetMap {
+						if !found {
+							notFound = append(notFound, target)
+						}
+					}
+					errs = append(errs, fmt.Errorf("the requested targets are not found: %v", notFound))
+				}
+				if len(errs) > 0 {
+					break
+				}
+
+				// Mark all the requested modules and their transitive closure as active.
+				// TODO(b/515147811): improve the performance here.
+				for _, m := range requested {
+					visitDeps(m, func(dep depInfo, parent *moduleInfo) bool {
+						group := dep.module.group
+						if group.passive {
+							group.passive = false
+						}
+						return true
+					})
+				}
+				for _, m := range c.moduleGroups {
+					if m.passive {
+						m.modules = nil
+					}
+				}
+			}
 			name := mutatorGroup[0].name
 			if len(mutatorGroup) > 1 {
 				name += "_plus_" + strconv.Itoa(len(mutatorGroup)-1)
@@ -3121,20 +3853,30 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	direction mutatorDirection) (deps []string, errs []error) {
 
 	type globalStateChange struct {
-		reverse    []reverseDep
-		rename     []rename
-		replace    []replace
-		newModules []*moduleInfo
-		deps       []string
+		reverse             []reverseDep
+		rename              []rename
+		replace             []replace
+		newModules          []*moduleInfo
+		onDemandModules     []*moduleInfo
+		onDemandReverseDeps []reverseDep
+		deps                []string
+	}
+
+	type createdOnDemandStateChange struct {
+		module              *moduleInfo
+		moduleReplaceWithCh chan *moduleInfo
 	}
 
 	reverseDeps := make(map[*moduleInfo][]depInfo)
+	onDemandReverseDeps := make(map[*moduleInfo]map[*moduleInfo]bool)
 	var rename []rename
 	var replace []replace
 	var newModules []*moduleInfo
+	var onDemandModules []*moduleInfo
 
 	errsCh := make(chan []error)
 	globalStateCh := make(chan globalStateChange)
+	createdOnDemandStateCh := make(chan createdOnDemandStateChange)
 	done := make(chan bool)
 
 	c.needsUpdateDependencies = 0
@@ -3142,6 +3884,39 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	visit := func(module *moduleInfo, pause pauseFunc) bool {
 		if module.splitModules != nil {
 			panic("split module found in sorted module list")
+		}
+		if module.createdOnDemand || module.newlyActivated {
+			// Send a request to the main coordinator goroutine to check
+			// if the previous mutators need to be run on this on demand variant.
+			// This allows the coordinator goroutine to dedupe processing if necessary.
+			moduleReplaceWithCh := make(chan *moduleInfo)
+			createdOnDemandStateCh <- createdOnDemandStateChange{
+				module,
+				moduleReplaceWithCh,
+			}
+			moduleReplaceWith := <-moduleReplaceWithCh
+			if module == moduleReplaceWith {
+				startIndex := 0
+				if module.group.createdByMutator {
+					startIndex = c.mutatorIndexAfterLastCreateModule
+				}
+				reverseDeps, errs := c.rerunMutatorsOnVariantOnDemand(module, startIndex, mutatorGroup[len(mutatorGroup)-1].index, pause, config) // Mutate till the current mutator.
+				if len(errs) > 0 {
+					errsCh <- errs
+				}
+				globalStateCh <- globalStateChange{
+					reverse:             reverseDeps,
+					onDemandModules:     []*moduleInfo{module},
+					onDemandReverseDeps: module.newOnDemandReverseDeps,
+				}
+			} else {
+				// Pause till the chosen variant has been ramped up to the current mutator.
+				// This ensures that rdeps do not resume early.
+				pause(moduleReplaceWith)
+			}
+			module.createdOnDemandReplaceWith = moduleReplaceWith
+			module.newlyActivated = false
+			return false
 		}
 
 		mctx := mutatorContextPool.Get()
@@ -3165,7 +3940,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 						err.addIn(in)
 						mctx.error(err)
 					} else {
-						mctx.error(newPanicErrorf(r, in))
+						mctx.error(newPanicErrorf(r, "%s", in))
 					}
 				}
 			}()
@@ -3174,26 +3949,44 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 
 		module.finishedMutator = mutatorGroup[len(mutatorGroup)-1].index
 
+		if len(mctx.continuableErrors) > 0 {
+			errsCh <- mctx.continuableErrors
+		}
+
 		hasErrors := false
 		if len(mctx.errs) > 0 {
 			errsCh <- mctx.errs
 			hasErrors = true
 		} else {
-			if len(mctx.reverseDeps) > 0 || len(mctx.replace) > 0 || len(mctx.rename) > 0 || len(mctx.newModules) > 0 || len(mctx.ninjaFileDeps) > 0 {
+			if len(mctx.reverseDeps) > 0 || len(mctx.replace) > 0 || len(mctx.rename) > 0 || len(mctx.newModules) > 0 || len(mctx.ninjaFileDeps) > 0 || len(mctx.module.newOnDemandReverseDeps) > 0 {
 				globalStateCh <- globalStateChange{
-					reverse:    mctx.reverseDeps,
-					replace:    mctx.replace,
-					rename:     mctx.rename,
-					newModules: mctx.newModules,
-					deps:       mctx.ninjaFileDeps,
+					reverse:             mctx.reverseDeps,
+					replace:             mctx.replace,
+					rename:              mctx.rename,
+					newModules:          mctx.newModules,
+					deps:                mctx.ninjaFileDeps,
+					onDemandReverseDeps: module.newOnDemandReverseDeps,
 				}
 			}
 		}
+		if (module.startedMutator == c.mutatorIndexAfterLastCreateModule) && !c.GetSplitAllVariants() {
+			// Store core module info after the final CreateModule mutator.
+			// This ensures that storeCoreModuleInfo is called on modules
+			// created using CreateModule.
+			mctx.storeCoreModuleInfo()
+		}
+
 		mutatorContextPool.Put(mctx)
 		mctx = nil
 
 		return hasErrors
 	}
+
+	type onDemandModuleUniqueKey struct {
+		group   *moduleGroup
+		variant string
+	}
+	variantToOnDemandModule := map[onDemandModuleUniqueKey]*moduleInfo{}
 
 	// Process errs and reverseDeps in a single goroutine
 	go func() {
@@ -3205,10 +3998,34 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 				for _, r := range globalStateChange.reverse {
 					reverseDeps[r.module] = append(reverseDeps[r.module], r.dep)
 				}
+				for _, r := range globalStateChange.onDemandReverseDeps {
+					if _, exists := onDemandReverseDeps[r.module]; !exists {
+						onDemandReverseDeps[r.module] = make(map[*moduleInfo]bool)
+					}
+					onDemandReverseDeps[r.module][r.dep.module] = true
+				}
 				replace = append(replace, globalStateChange.replace...)
 				rename = append(rename, globalStateChange.rename...)
 				newModules = append(newModules, globalStateChange.newModules...)
+				onDemandModules = append(onDemandModules, globalStateChange.onDemandModules...)
 				deps = append(deps, globalStateChange.deps...)
+			case createdOnDemandStateChange := <-createdOnDemandStateCh:
+				var variantSb strings.Builder
+				mod := createdOnDemandStateChange.module
+				for _, mutator := range slices.Sorted(maps.Keys(mod.requestedOnDemandVariant.variations)) {
+					variantSb.WriteString("-")
+					variantSb.WriteString(mod.requestedOnDemandVariant.variations[mutator])
+				}
+				uniqueDepKey := onDemandModuleUniqueKey{
+					mod.group,
+					variantSb.String(),
+				}
+				if existing, exists := variantToOnDemandModule[uniqueDepKey]; exists {
+					createdOnDemandStateChange.moduleReplaceWithCh <- existing
+				} else {
+					createdOnDemandStateChange.moduleReplaceWithCh <- createdOnDemandStateChange.module
+					variantToOnDemandModule[uniqueDepKey] = createdOnDemandStateChange.module
+				}
 			case <-done:
 				return
 			}
@@ -3281,8 +4098,22 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}
 
+	// Set forward/reverseDeps of on-demand variants.
+	// Sort the deps to ensure deterministic orderding.
+	for module, depsAsKeys := range onDemandReverseDeps {
+		deps := slices.Collect(maps.Keys(depsAsKeys))
+		slices.SortFunc(deps, func(a, b *moduleInfo) int {
+			return cmp.Compare(a.variant.name, b.variant.name)
+		})
+		for _, dep := range deps {
+			module.forwardDeps = append(module.forwardDeps, dep)
+			dep.reverseDeps = append(dep.reverseDeps, module)
+		}
+		module.newOnDemandReverseDeps = nil
+	}
+
 	for _, module := range newModules {
-		errs = c.addModule(module)
+		errs = c.addModule(module, true)
 		if len(errs) > 0 {
 			return nil, errs
 		}
@@ -3305,22 +4136,73 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}
 
-	return deps, errs
-}
-
-// Replaces every build logic module with a clone of itself.  Prevents introducing problems where
-// a mutator sets a non-property member variable on a module, which works until a later mutator
-// creates variants of that module.
-func (c *Context) cloneModules() {
-	errs := parallelVisit(c.iterateAllVariants(), unorderedVisitorImpl{}, parallelVisitLimit,
-		func(m *moduleInfo, pause pauseFunc) bool {
-			m.logicModule, m.properties = c.cloneLogicModule(m)
-			m.logicModule.setInfo(m)
-			return false
-		})
-	if len(errs) > 0 {
-		panic(errs)
+	// Add the on-demand variant into its module group.
+	// Since there can be inter-variant deps, it needs to be inserted before its inter-variant rdep.
+	insertIntoModuleGroup := func(module *moduleInfo) {
+		if !module.createdOnDemand {
+			return
+		}
+		isInterVariantDep := false
+		// Check reverseDeps to see if inter-variant rdep exists.
+		for _, rdep := range module.reverseDeps {
+			if rdep.group == module.group {
+				isInterVariantDep = true
+				break
+			}
+		}
+		insertIndex := len(module.group.modules)
+		if isInterVariantDep {
+			insertIndex = slices.IndexFunc(module.group.modules, func(groupModule *moduleInfo) bool {
+				return slices.ContainsFunc(groupModule.directDeps, func(directDep depInfo) bool {
+					return directDep.module == module
+				})
+			})
+			if insertIndex == -1 {
+				insertIndex = len(module.group.modules)
+			}
+		}
+		module.group.modules = slices.Insert(module.group.modules, insertIndex, module)
 	}
+
+	moduleGroupsWithOnDemandModules := make(map[*moduleGroup]bool)
+
+	for _, module := range onDemandModules {
+		moduleGroupsWithOnDemandModules[module.group] = true
+		insertIntoModuleGroup(module)
+		for _, fd := range module.newDirectDeps {
+			fd.reverseDeps = append(fd.reverseDeps, module)
+			// AddVariationDependency allows adding a dependency on itself, but only if
+			// that module is earlier in the module list than this one, since we always
+			// run GenerateBuildActions in order for the variants of a module
+			if fd.group == module.group && beforeInModuleList(module, fd, module.group.modules) {
+				return nil, []error{&BlueprintError{
+					Err: fmt.Errorf("%q depends on later version of itself", module.Name()),
+					Pos: module.pos,
+				}}
+			}
+		}
+
+		// The module has been created and mutated.
+		// For future mutators, this variant is the same as normal variants.
+		// Set this flag to false so that we do not try to call `rerunMutatorsOnVariantOnDemand` again.
+		module.createdOnDemand = false
+		module.createdOnDemandReplaceWith = nil
+		module.newDirectDeps = nil
+		module.newOnDemandReverseDeps = nil
+		module.createdOnDemandSupportedSplits = nil
+		module.group.cachedVariantsOnDemand = nil
+		module.requestedOnDemandVariant = variationMap{}
+		module.requestedOnDemandTransitionInfos = nil
+		module.group.passive = false
+	}
+
+	for g := range moduleGroupsWithOnDemandModules {
+		slices.SortStableFunc(g.modules, func(a, b *moduleInfo) int {
+			return cmp.Compare(a.sortIndex, b.sortIndex)
+		})
+	}
+
+	return deps, errs
 }
 
 // Removes modules[i] from the list and inserts newModules... where it was located, returning
@@ -3375,8 +4257,8 @@ func (c *Context) generateModuleBuildActions(config interface{},
 
 	visitErrs := parallelVisit(c.iterateAllVariants(), bottomUpVisitor, parallelVisitLimit,
 		func(module *moduleInfo, pause pauseFunc) bool {
-			uniqueName := c.nameInterface.UniqueName(newNamespaceContext(module), module.group.name)
-			sanitizedName := toNinjaName(uniqueName)
+			module.cachedUniqueName = c.nameInterface.UniqueName(newNamespaceContext(module), module.group.name)
+			sanitizedName := toNinjaName(module.cachedUniqueName)
 			sanitizedVariant := toNinjaName(module.variant.name)
 
 			prefix := moduleNamespacePrefix(sanitizedName + "_" + sanitizedVariant)
@@ -3406,7 +4288,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 				mctx.evaluator = nil
 			}()
 
-			mctx.module.startedGenerateBuildActions = true
+			module.startedGenerateBuildActions = true
 
 			func() {
 				defer func() {
@@ -3416,23 +4298,36 @@ func (c *Context) generateModuleBuildActions(config interface{},
 							err.addIn(in)
 							mctx.error(err)
 						} else {
-							mctx.error(newPanicErrorf(r, in))
+							mctx.error(newPanicErrorf(r, "%s", in))
 						}
 					}
 				}()
-				if !mctx.restoreModuleBuildActions() {
-					mctx.module.logicModule.GenerateBuildActions(mctx)
+				if !module.restoreModuleBuildActions(c) || c.incrementalProviderTest {
+					if !c.SkipCloneModulesAfterMutators {
+						// Replaces every build logic module with a clone of itself.  Prevents introducing problems where
+						// a mutator sets a non-property member variable on a module, which works until a later mutator
+						// creates variants of that module.
+						module.logicModule, module.properties = c.cloneLogicModule(module)
+						module.logicModule.setInfo(module)
+					}
+
+					module.logicModule.GenerateBuildActions(mctx)
 				}
+				module.calculateProviderHash()
 			}()
 
-			mctx.module.finishedGenerateBuildActions = true
+			module.finishedGenerateBuildActions = true
+
+			if len(mctx.continuableErrors) > 0 {
+				errsCh <- mctx.continuableErrors
+			}
 
 			if len(mctx.errs) > 0 {
 				errsCh <- mctx.errs
 				return true
 			}
 
-			if module.missingDeps != nil && !mctx.handledMissingDeps {
+			if module.missingDeps != nil && !mctx.handledMissingDeps && !module.incrementalRestored {
 				var errs []error
 				for _, depName := range module.missingDeps {
 					errs = append(errs, c.missingDependencyError(module, depName))
@@ -3443,15 +4338,19 @@ func (c *Context) generateModuleBuildActions(config interface{},
 
 			depsCh <- mctx.ninjaFileDeps
 
-			if mctx.module.freeAfterGenerateBuildActions {
+			if module.freeAfterGenerateBuildActions {
 				// This module is freed after GenerateBuildActions complete, requiring all future accesses
 				// to go through ModuleProxy instead of the Module.
 				// Cache Module.Name() and Module.String() for future use in ModuleProxy.Name() and ModuleProxy.String()
-				mctx.module.cachedName = mctx.module.logicModule.Name()
-				mctx.module.cachedString = mctx.module.logicModule.String()
-				mctx.module.logicModule = nil
-				mctx.module.properties = nil
-				mctx.module.propertyPos = nil
+				module.cachedName = module.logicModule.Name()
+				module.cachedString = module.logicModule.String()
+				// When soong debug data is requested, don't remove these info, they will show up in soong-debug-info.json.
+				if c.moduleDebugDataChannel == nil {
+					// TODO: logicModule is needed to evaluate configurable properties, we should figure out an alternative.
+					module.logicModule = nil
+					module.properties = nil
+					module.propertyPos = nil
+				}
 			}
 
 			newErrs := c.processLocalBuildActions(&module.actionDefs,
@@ -3501,6 +4400,12 @@ func (c *Context) WriteIncrementalDebugInfo(filename string, modules []*moduleIn
 func (c *Context) generateOneSingletonBuildActions(config interface{},
 	info *singletonInfo, liveGlobals *liveTracker) ([]string, []error) {
 
+	if len(c.partialAnalysisTargets) > 0 && info.skipPartial {
+		info.startedGenerateBuildActions = true
+		info.finishedGenerateBuildActions = true
+		return nil, nil
+	}
+
 	var deps []string
 	var errs []error
 
@@ -3510,12 +4415,15 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 	scope := newLocalScope(nil, singletonNamespacePrefix(info.name))
 
 	sctx := &singletonContext{
-		name:    info.name,
-		context: c,
-		config:  config,
-		scope:   scope,
-		globals: liveGlobals,
+		singleton:    info,
+		context:      c,
+		config:       config,
+		scope:        scope,
+		globals:      liveGlobals,
+		depProviders: make(map[int]bool),
 	}
+
+	info.startedGenerateBuildActions = true
 
 	func() {
 		defer func() {
@@ -3525,12 +4433,67 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 					err.addIn(in)
 					sctx.error(err)
 				} else {
-					sctx.error(newPanicErrorf(r, in))
+					sctx.error(newPanicErrorf(r, "%s", in))
 				}
 			}
 		}()
-		info.singleton.GenerateBuildActions(sctx)
+
+		c.restoreSingleton(info)
+		if !info.incrementalRestored || c.incrementalProviderTest {
+			info.singleton.GenerateBuildActions(sctx)
+		}
+		// A caching entry for singletons is only written if the singleton
+		// depends on at least one provider. If zero providers are consumed,
+		// the cache restore process would fail to locate
+		// a cache entry, forcing the singleton to re-execute on every build.
+		//
+		// An edge case where a coding change removes a provider dependency is safely handled
+		// because any detected code change automatically invalidates the entire global cache,
+		// ensuring system consistency.
+		if info.buildActionCacheKey != nil && !info.incrementalRestored {
+			cache := make(map[int]proptools.Hash)
+			for k, _ := range sctx.depProviders {
+				// A singleton might depend on both module providers and singleton providers, and
+				// the hashes of all the former are stored in context globally, and the hashes of
+				// the latter are stored inside the current singletonInfo.
+				if providerRegistry[k].mutator == singletonTag {
+					cache[k] = info.providerValueHashes[k]
+				} else {
+					cache[k] = c.providerValueHashes[k]
+				}
+			}
+
+			var providerHashes []ProviderHash
+			for i, p := range info.providers {
+				if p == nil {
+					continue
+				}
+				err := c.keyValueStoreCache.writeProvider(c.EncContext, info.providerInitialValueHashes[i], CachedProvider{
+					Id:    providerRegistry[i],
+					Value: p,
+				})
+				if err != nil {
+					panic(err)
+				}
+				providerHashes = append(providerHashes,
+					ProviderHash{
+						Id:   providerRegistry[i],
+						Hash: info.providerInitialValueHashes[i],
+					})
+			}
+
+			if err := c.keyValueStoreCache.writeSingletonBuildAction(c.EncContext, info.buildActionCacheKey,
+				&SingletonActionCachedData{
+					ProviderHashes:           providerHashes,
+					DependencyProviderHashes: cache,
+					GlobCache:                info.globCache,
+				}); err != nil {
+				panic(err)
+			}
+		}
 	}()
+
+	info.finishedGenerateBuildActions = true
 
 	if len(sctx.errs) > 0 {
 		errs = append(errs, sctx.errs...)
@@ -3538,11 +4501,75 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 	}
 
 	deps = append(deps, sctx.ninjaFileDeps...)
+	info.subninjas = append(info.subninjas, sctx.subninjas...)
 
 	newErrs := c.processLocalBuildActions(&info.actionDefs,
 		&sctx.actionDefs, liveGlobals)
 	errs = append(errs, newErrs...)
 	return deps, errs
+}
+
+func (c *Context) restoreSingleton(info *singletonInfo) {
+	info.incrementalSupported = c.GetIncrementalEnabled() && info.singleton.IncrementalSupported()
+	if !info.incrementalSupported {
+		return
+	}
+
+	info.buildActionCacheKey = &DataCacheKey{
+		Id: info.name,
+	}
+
+	// We can pursue a incremental analysis because there is no soong coding change, no
+	// product config and env variable changes.
+	if !c.GetIncrementalAnalysis() {
+		return
+	}
+
+	data, err := c.keyValueStoreCache.readSingletonBuildAction(c.EncContext, info.buildActionCacheKey)
+	if err != nil {
+		panic(err)
+	}
+	if data == nil {
+		return
+	}
+
+	// This logic here assumes a singleton's behavior is a pure function of its providers.
+	// Conditional access to certain providers must also be based on other provider
+	// values, ensuring that any behavioral change is captured by the input providers hashes.
+	for k, v := range data.DependencyProviderHashes {
+		var hash proptools.Hash
+		if providerRegistry[k].mutator == singletonTag {
+			hash = info.providerValueHashes[k]
+		} else {
+			hash = c.providerValueHashes[k]
+		}
+		if hash != v {
+			return
+		}
+	}
+
+	for _, glob := range data.GlobCache {
+		result, err := c.glob(glob.Pattern, glob.Excludes)
+		if err != nil {
+			panic(newPanicErrorf(err, "failed to glob for cached singleton: %s %s %v", info.name, glob.Pattern, glob.Excludes))
+		}
+		hash, err := proptools.CalculateHash(stringList(result))
+		if err != nil {
+			panic(newPanicErrorf(err, "failed to calculate hash for cached glob result: %s", info.name))
+		}
+		if hash != glob.Result {
+			// Don't restore, a glob result has changed.
+			return
+		}
+	}
+
+	info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+	info.hasUnrestoredProvider = make([]atomic.Bool, len(providerRegistry))
+	for _, provider := range data.ProviderHashes {
+		info.hasUnrestoredProvider[provider.Id.id].Store(true)
+		info.providerInitialValueHashes[provider.Id.id] = provider.Hash
+	}
+	info.incrementalRestored = true
 }
 
 func (c *Context) generateParallelSingletonBuildActions(config interface{},
@@ -3580,13 +4607,11 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 			// Skip any singletons registered with parallel=false.
 			continue
 		}
-		wg.Add(1)
-		go func(inf *singletonInfo) {
-			defer wg.Done()
-			newDeps, newErrs := c.generateOneSingletonBuildActions(config, inf, liveGlobals)
+		wg.Go(func() {
+			newDeps, newErrs := c.generateOneSingletonBuildActions(config, info, liveGlobals)
 			depsCh <- newDeps
 			errsCh <- newErrs
-		}(info)
+		})
 	}
 	wg.Wait()
 
@@ -3594,6 +4619,30 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 	<-cancelCh
 
 	return deps, errs
+}
+
+func (c *Context) calculateProvidersHashes() {
+	c.providerValueHashes = make([]proptools.Hash, len(providerRegistry))
+	var wg sync.WaitGroup
+	for i := range len(providerRegistry) {
+		wg.Go(func() {
+			var providerHashes []proptools.Hash
+			// For singleton providers we collect provider hashes from singletons.
+			if providerRegistry[i].mutator != singletonTag {
+				c.visitAllModuleInfos(func(m *moduleInfo) {
+					if m.providerInitialValueHashes != nil {
+						providerHashes = append(providerHashes, m.providerInitialValueHashes[i])
+					}
+				})
+			}
+			var err error
+			c.providerValueHashes[i], err = proptools.CalculateHash(hashList(providerHashes))
+			if err != nil {
+				panic(err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func (c *Context) generateSingletonBuildActions(config interface{},
@@ -3618,11 +4667,38 @@ func (c *Context) generateSingletonBuildActions(config interface{},
 	// don't cause a data race when they trigger a resort in VisitAllModules.
 	c.sortedModuleGroups()
 
+	if c.GetIncrementalEnabled() {
+		c.calculateProvidersHashes()
+	}
+
 	// First, take care of any singletons that want to run in parallel.
 	deps, errs = c.generateParallelSingletonBuildActions(config, singletons, liveGlobals)
 
 	for _, info := range singletons {
 		if !info.parallel {
+			if c.GetIncrementalEnabled() {
+				// A singleton might depend on modules and other singletons that run before it.
+				// We already captured the provider hashes of all the modules in calculateProvidersHashes,
+				// now we calculate the hashes of all singletons that the current one might depend on.
+				info.providerValueHashes = make([]proptools.Hash, len(providerRegistry))
+				for i := range len(providerRegistry) {
+					var providerHashes []proptools.Hash
+					if providerRegistry[i].mutator == singletonTag {
+						c.VisitAllSingletons(func(s SingletonProxy) {
+							hash := proptools.ZeroHash
+							if s.singleton.providerInitialValueHashes != nil {
+								hash = s.singleton.providerInitialValueHashes[i]
+							}
+							providerHashes = append(providerHashes, hash)
+						})
+					}
+					var err error
+					info.providerValueHashes[i], err = proptools.CalculateHash(hashList(providerHashes))
+					if err != nil {
+						panic(err)
+					}
+				}
+			}
 			runSingleton(info)
 			if len(errs) > maxErrors {
 				break
@@ -3720,6 +4796,11 @@ type rename struct {
 	name  string
 }
 
+type onDemandDep struct {
+	from, to *moduleInfo
+	tag      DependencyTag
+}
+
 // moduleVariantsThatDependOn takes the name of a module and a dependency and returns the all the variants of the
 // module that depends on the dependency.
 func (c *Context) moduleVariantsThatDependOn(name string, dep *moduleInfo) []*moduleInfo {
@@ -3808,10 +4889,15 @@ func (c *Context) moduleGroupFromName(name string, namespace Namespace) *moduleG
 }
 
 func (c *Context) sortedModuleGroups() []*moduleGroup {
+	moduleLess := func(a, b *moduleInfo) int {
+		return cmp.Compare(a.variant.name, b.variant.name)
+	}
 	if c.cachedSortedModuleGroups == nil || c.cachedDepsModified {
 		unwrap := func(wrappers []ModuleGroup) []*moduleGroup {
 			result := make([]*moduleGroup, 0, len(wrappers))
 			for _, group := range wrappers {
+				// Order the module variants in-place
+				slices.SortFunc(group.moduleGroup.modules, moduleLess)
 				result = append(result, group.moduleGroup)
 			}
 			return result
@@ -4203,6 +5289,24 @@ func (c *Context) VisitDirectDepsProxies(module ModuleOrProxy, visit func(Module
 	}
 }
 
+func (c *Context) VisitDirectDepsProxiesWithTags(module ModuleOrProxy, visit func(ModuleProxy, DependencyTag)) {
+	topModule := module.info()
+
+	var visiting *moduleInfo
+
+	defer func() {
+		if r := recover(); r != nil {
+			panic(newPanicErrorf(r, "VisitDirectDepsProxies(%s, %s) for dependency %s",
+				topModule, funcName(visit), visiting))
+		}
+	}()
+
+	for _, dep := range topModule.directDeps {
+		visiting = dep.module
+		visit(ModuleProxy{dep.module}, dep.tag)
+	}
+}
+
 func (c *Context) VisitDirectDepsWithTags(module Module, visit func(Module, DependencyTag)) {
 	topModule := module.info()
 
@@ -4341,8 +5445,37 @@ func (c *Context) VisitAllModuleVariantProxies(module ModuleProxy, visit func(Mo
 	})
 }
 
+func (c *Context) VisitAllSingletons(visit func(singleton SingletonProxy)) {
+	var singleton *singletonInfo
+
+	defer func() {
+		if r := recover(); r != nil {
+			panic(newPanicErrorf(r, "VisitAllSingletons(%s) for %s",
+				funcName(visit), singleton.name))
+		}
+	}()
+
+	for _, singleton = range c.singletonInfo {
+		// Only return the finished ones
+		if singleton.finishedGenerateBuildActions {
+			visit(SingletonProxy{singleton: singleton})
+		}
+	}
+}
+
 func (c *Context) ModuleToProxy(module ModuleOrProxy) ModuleProxy {
 	return ModuleProxy{module.info()}
+}
+
+func (c *Context) CaptureBuildParams() {
+	c.captureBuildParams = true
+}
+
+func (c *Context) BuildParamsForModule(module ModuleOrProxy) []BuildParams {
+	if p := module.info().buildParams; p != nil {
+		return *p
+	}
+	return nil
 }
 
 // Singletons returns a list of all registered Singletons.
@@ -4364,6 +5497,15 @@ func (c *Context) SingletonName(singleton Singleton) string {
 	return ""
 }
 
+func (c *Context) singletonByName(name string) *singletonInfo {
+	for _, s := range c.singletonInfo {
+		if s.name == name {
+			return s
+		}
+	}
+	return nil
+}
+
 // Checks that the hashes of all the providers match the hashes from when they were first set.
 // Does nothing on success, returns a list of errors otherwise. It's recommended to run this
 // in a goroutine.
@@ -4371,51 +5513,27 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 	if !c.buildActionsReady {
 		return []error{ErrBuildActionsNotReady}
 	}
-	toProcess := make(chan *moduleInfo)
-	errorCh := make(chan []error)
-	var wg sync.WaitGroup
-	go func() {
-		for m := range c.iterateAllVariants() {
-			toProcess <- m
-		}
-		close(toProcess)
-	}()
-	for i := 0; i < 1000; i++ {
-		wg.Add(1)
-		go func() {
-			var errors []error
-			for m := range toProcess {
-				for i, provider := range m.providers {
-					if provider != nil {
-						hash, err := proptools.CalculateHash(provider)
-						if err != nil {
-							errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set, and no longer hashable afterwards: %s", providerRegistry[i].typ, m.Name(), err.Error()))
-							continue
-						}
-						if m.providerInitialValueHashes[i] != hash {
-							errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set", providerRegistry[i].typ, m.Name()))
-						}
-					} else if m.providerInitialValueHashes[i] != 0 {
-						// This should be unreachable, because in setProvider we check if the provider has already been set.
-						errors = append(errors, fmt.Errorf("provider %q on module %q was unset somehow, this is an internal error", providerRegistry[i].typ, m.Name()))
-					}
-				}
-			}
-			if errors != nil {
-				errorCh <- errors
-			}
-			wg.Done()
-		}()
-	}
-	go func() {
-		wg.Wait()
-		close(errorCh)
-	}()
 
-	var errors []error
-	for newErrors := range errorCh {
-		errors = append(errors, newErrors...)
-	}
+	errors := parallelVisitSimple(c.iterateAllVariants(), 1000, func(m *moduleInfo, _ int) []error {
+		var errors []error
+		for i, provider := range m.providers {
+			if provider != nil {
+				hash, err := proptools.CalculateHashReflection(provider)
+				if err != nil {
+					errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set, and no longer hashable afterwards: %s", providerRegistry[i].typ, m.Name(), err.Error()))
+					continue
+				}
+				if m.providerInitialValueHashes[i] != hash {
+					errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set", providerRegistry[i].typ, m.Name()))
+				}
+			} else if m.providerInitialValueHashes[i] != proptools.ZeroHash && !m.hasUnrestoredProvider[i].Load() {
+				// This should be unreachable, because in setProvider we check if the provider has already been set.
+				errors = append(errors, fmt.Errorf("provider %q on module %q was unset somehow, this is an internal error", providerRegistry[i].typ, m.Name()))
+			}
+		}
+		return errors
+	})
+
 	return errors
 }
 
@@ -4440,7 +5558,7 @@ func (c *Context) WriteBuildFile(w StringWriterWriter, shardNinja bool, ninjaFil
 			return
 		}
 
-		if err = c.writeSubninjas(nw); err != nil {
+		if err = c.writeSubninjas(nw, c.subninjas); err != nil {
 			return
 		}
 
@@ -4498,13 +5616,6 @@ func (s *pkgAssociationSorter) Swap(i, j int) {
 }
 
 func (c *Context) writeBuildFileHeader(nw *ninjaWriter) error {
-	headerTemplate := template.New("fileHeader")
-	_, err := headerTemplate.Parse(fileHeaderTemplate)
-	if err != nil {
-		// This is a programming error.
-		panic(err)
-	}
-
 	var pkgs []pkgAssociation
 	maxNameLen := 0
 	for pkg, name := range c.nameTracker.pkgNames {
@@ -4528,7 +5639,7 @@ func (c *Context) writeBuildFileHeader(nw *ninjaWriter) error {
 	}
 
 	buf := bytes.NewBuffer(nil)
-	err = headerTemplate.Execute(buf, params)
+	err := fileHeaderTemplate.Execute(buf, params)
 	if err != nil {
 		return err
 	}
@@ -4548,8 +5659,8 @@ func (c *Context) writeNinjaRequiredVersion(nw *ninjaWriter) error {
 	return nw.BlankLine()
 }
 
-func (c *Context) writeSubninjas(nw *ninjaWriter) error {
-	for _, subninja := range c.subninjas {
+func (c *Context) writeSubninjas(nw *ninjaWriter, subninjas []string) error {
+	for _, subninja := range subninjas {
 		err := nw.Subninja(subninja)
 		if err != nil {
 			return err
@@ -4696,19 +5807,6 @@ func (s depSorter) Swap(i, j int) {
 	s.deps[i], s.deps[j] = s.deps[j], s.deps[i]
 }
 
-type moduleSorter struct {
-	modules       []*moduleInfo
-	nameInterface NameInterface
-}
-
-func (s moduleSorter) Len() int {
-	return len(s.modules)
-}
-
-func (s moduleSorter) Less(i, j int) bool {
-	return moduleLess(s.modules[i], s.modules[j], s.nameInterface)
-}
-
 func moduleLess(iMod, jMod *moduleInfo, nameInterface NameInterface) bool {
 	iName := nameInterface.UniqueName(newNamespaceContext(iMod), iMod.group.name)
 	jName := nameInterface.UniqueName(newNamespaceContext(jMod), jMod.group.name)
@@ -4724,10 +5822,6 @@ func moduleLess(iMod, jMod *moduleInfo, nameInterface NameInterface) bool {
 	} else {
 		return iName < jName
 	}
-}
-
-func (s moduleSorter) Swap(i, j int) {
-	s.modules[i], s.modules[j] = s.modules[j], s.modules[i]
 }
 
 func GetNinjaShardFiles(ninjaFile string) []string {
@@ -4750,19 +5844,29 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 	defer c.EndEvent("modules")
 
 	var modules []*moduleInfo
-	var incModules []*moduleInfo
 
 	for module := range c.iterateAllVariants() {
-		if module.incrementalSupported {
-			incModules = append(incModules, module)
-			continue
-		}
 		modules = append(modules, module)
 	}
-	sort.Sort(moduleSorter{modules, c.nameInterface})
-	sort.Sort(moduleSorter{incModules, c.nameInterface})
 
-	phonys := c.deduplicateOrderOnlyDeps(append(modules, incModules...))
+	// cachedNameModuleLess is similar to moduleLess, but uses the namespaced name cached in
+	// moduleInfo.uniqueName instead of recomputing it each time.
+	cachedNameModuleLess := func(a, b *moduleInfo) int {
+		if a.cachedUniqueName == b.cachedUniqueName {
+			if a.variant.name == b.variant.name {
+				panic(fmt.Sprintf("duplicate module name: %s %s: %#v and %#v\n",
+					a.cachedUniqueName, a.variant.name, a.variant.variations, a.variant.variations))
+			} else {
+				return cmp.Compare(a.variant.name, b.variant.name)
+			}
+		} else {
+			return cmp.Compare(a.cachedUniqueName, b.cachedUniqueName)
+		}
+	}
+
+	slices.SortFunc(modules, cachedNameModuleLess)
+
+	phonys := c.deduplicateOrderOnlyDeps(modules)
 
 	c.EventHandler.Do("sort_phony_builddefs", func() {
 		// sorting for determinism, the phony output names are stable
@@ -4775,12 +5879,6 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 		return err
 	}
 
-	headerTemplate := template.New("moduleHeader")
-	if _, err := headerTemplate.Parse(moduleHeaderTemplate); err != nil {
-		// This is a programming error.
-		panic(err)
-	}
-
 	if shardNinja {
 		var wg sync.WaitGroup
 		errorCh := make(chan error)
@@ -4788,10 +5886,8 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 		shardedModules := proptools.ShardByCount(modules, len(files))
 		for i, batchModules := range shardedModules {
 			file := files[i]
-			wg.Add(1)
-			go func(file string, batchModules []*moduleInfo) {
-				defer wg.Done()
-				f, err := c.fs.OpenFile(JoinPath(c.SrcDir(), file), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, OutFilePermissions)
+			wg.Go(func() {
+				f, err := pathtools.OpenWithTruncateOnClose(c.fs, JoinPath(c.SrcDir(), file))
 				if err != nil {
 					errorCh <- fmt.Errorf("error opening Ninja file shard: %s", err)
 					return
@@ -4810,39 +5906,24 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 					}
 				}()
 				writer := newNinjaWriter(buf)
-				err = c.writeModuleAction(batchModules, writer, headerTemplate)
+				err = c.writeIncrementalModules(batchModules, writer)
 				if err != nil {
 					errorCh <- err
 				}
-			}(file, batchModules)
+			})
 			nw.Subninja(file)
 		}
 
-		suffix := ".ninja"
-		base := strings.TrimSuffix(ninjaFileName, suffix)
-		file := fmt.Sprintf("%s.incremental%s", base, suffix)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := writeIncrementalModules(c, file, incModules, headerTemplate)
-			if err != nil {
-				errorCh <- err
-			}
-		}()
-		nw.Subninja(file)
-
 		if c.GetIncrementalEnabled() {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				parallelVisit(slices.Values(incModules), unorderedVisitorImpl{}, parallelVisitLimit,
-					func(m *moduleInfo, pause pauseFunc) bool {
+			wg.Go(func() {
+				parallelVisitSimple(slices.Values(modules), parallelVisitLimit,
+					func(m *moduleInfo, _ int) []error {
 						if !m.incrementalRestored {
-							c.cacheModuleBuildActions(m)
+							m.cacheModuleBuildActions(c.EncContext, c.keyValueStoreCache)
 						}
-						return false
+						return nil
 					})
-			}()
+			})
 		}
 
 		go func() {
@@ -4851,7 +5932,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 		}()
 
 		if c.incrementalDebugFile != "" {
-			c.WriteIncrementalDebugInfo(c.incrementalDebugFile, incModules)
+			c.WriteIncrementalDebugInfo(c.incrementalDebugFile, modules)
 		}
 
 		var errors []error
@@ -4863,57 +5944,128 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 		}
 		return nil
 	} else {
-		return c.writeModuleAction(modules, nw, headerTemplate)
+		return c.writeModuleAction(modules, nw)
 	}
 }
 
-func writeIncrementalModules(c *Context, baseFile string, modules []*moduleInfo, headerTemplate *template.Template) error {
-	c.BeginEvent("write_incremental_modules")
-	defer c.EndEvent("write_incremental_modules")
-	bf, err := c.fs.OpenFile(JoinPath(c.SrcDir(), baseFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, OutFilePermissions)
-	if err != nil {
-		return err
+// A simplified version of parallelVisit where multiple calls to it can be run at the same time.
+func parallelVisitSimple(moduleIter iter.Seq[*moduleInfo], limit int, visit func(module *moduleInfo, idx int) []error) []error {
+	type moduleToProcess struct {
+		module *moduleInfo
+		index  int
 	}
-	defer bf.Close()
-	baseBuf := bufio.NewWriterSize(bf, 16*1024*1024)
-	defer baseBuf.Flush()
-	baseWriter := newNinjaWriter(baseBuf)
-
-	if c.GetIncrementalEnabled() {
-		inMemoryWriter := bytes.NewBuffer(nil)
-		var moduleBytes []byte
-		buf := bytes.NewBuffer(nil)
-		for _, module := range modules {
-			if !module.incrementalRestored {
-				inMemoryWriter.Reset()
-				mWriter := newNinjaWriter(inMemoryWriter)
-				if err := c.writeOneModuleAction(module, mWriter, headerTemplate, buf); err != nil {
-					return err
-				}
-				moduleBytes = inMemoryWriter.Bytes()
-				c.buildActionsCache.writeNinjaStatements(c.EncContext, module.buildActionCacheKey, moduleBytes)
-			} else if moduleBytes, err = c.buildActionsCache.readNinjaStatements(c.EncContext, module.buildActionCacheKey); err != nil {
-				return err
+	toProcess := make(chan moduleToProcess)
+	errorCh := make(chan []error)
+	var wg sync.WaitGroup
+	go func() {
+		idx := 0
+		for m := range moduleIter {
+			toProcess <- moduleToProcess{m, idx}
+			idx++
+		}
+		close(toProcess)
+	}()
+	for i := 0; i < limit; i++ {
+		wg.Go(func() {
+			var errors []error
+			for m := range toProcess {
+				errors = append(errors, visit(m.module, m.index)...)
 			}
+			if len(errors) > 0 {
+				errorCh <- errors
+			}
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(errorCh)
+	}()
+
+	var errors []error
+	for newErrors := range errorCh {
+		errors = append(errors, newErrors...)
+	}
+	return errors
+}
+func (c *Context) writeIncrementalModules(modules []*moduleInfo, baseWriter *ninjaWriter) error {
+	// Use a sync.Pool to reuse buffers and reduce memory allocations.
+	bufferPool := sync.Pool{
+		New: func() any {
+			// Pre-allocate a reasonably sized buffer for each new writer.
+			return bytes.NewBuffer(make([]byte, 0, 128*1024))
+		},
+	}
+	headerBufPool := sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+	writeSignals := make([]chan struct{}, len(modules))
+	for i := range writeSignals {
+		writeSignals[i] = make(chan struct{})
+	}
+
+	errs := parallelVisitSimple(slices.Values(modules), parallelVisitLimit, func(m *moduleInfo, idx int) []error {
+		var moduleBytes []byte
+		var err error
+
+		if m.incrementalRestored && !c.incrementalProviderTest {
+			// Read from the cache if the module is restored.
+			moduleBytes, err = c.keyValueStoreCache.readNinjaStatements(m.buildActionCacheKey)
+		} else {
+			// Generate statements for dirty modules.
+			inMemoryWriter := bufferPool.Get().(*bytes.Buffer)
+			inMemoryWriter.Reset()
+			defer bufferPool.Put(inMemoryWriter)
+
+			headerBuf := headerBufPool.Get().(*bytes.Buffer)
+			headerBuf.Reset()
+			defer headerBufPool.Put(headerBuf)
+
+			mWriter := newNinjaWriter(inMemoryWriter)
+			err = c.writeOneModuleAction(m, mWriter, headerBuf)
+			if err == nil {
+				// Make a copy of the bytes, as the buffer will be reused.
+				moduleBytes = slices.Clone(inMemoryWriter.Bytes())
+				// Write the newly generated statements back to the cache for incremental module.
+				if m.buildActionCacheKey != nil {
+					err = c.keyValueStoreCache.writeNinjaStatements(m.buildActionCacheKey, moduleBytes)
+				}
+			}
+		}
+
+		// Wait for the signal from the previous thread before writing even when an
+		// error happens to ensure no concurrently writing of the ninja file.
+		if idx > 0 {
+			<-writeSignals[idx-1]
+		}
+
+		if err == nil {
 			baseWriter.writer.Write(moduleBytes)
 		}
+
+		// Signal the next thread that it's clear to write.
+		close(writeSignals[idx])
+		if err != nil {
+			return []error{err}
+		}
 		return nil
-	} else {
-		return c.writeModuleAction(modules, baseWriter, headerTemplate)
+	})
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
+	return nil
 }
 
-func (c *Context) writeModuleAction(modules []*moduleInfo, nw *ninjaWriter, headerTemplate *template.Template) error {
+func (c *Context) writeModuleAction(modules []*moduleInfo, nw *ninjaWriter) error {
 	buf := bytes.NewBuffer(nil)
 	for _, module := range modules {
-		if err := c.writeOneModuleAction(module, nw, headerTemplate, buf); err != nil {
+		if err := c.writeOneModuleAction(module, nw, buf); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Context) writeOneModuleAction(module *moduleInfo, nw *ninjaWriter, headerTemplate *template.Template, buf *bytes.Buffer) error {
+func (c *Context) writeOneModuleAction(module *moduleInfo, nw *ninjaWriter, buf *bytes.Buffer) error {
 	if len(module.actionDefs.variables)+len(module.actionDefs.rules)+len(module.actionDefs.buildDefs) == 0 {
 		return nil
 	}
@@ -4936,7 +6088,7 @@ func (c *Context) writeOneModuleAction(module *moduleInfo, nw *ninjaWriter, head
 		"pos":       relPos,
 		"variant":   module.variant.name,
 	}
-	if err := headerTemplate.Execute(buf, infoMap); err != nil {
+	if err := moduleHeaderTemplate.Execute(buf, infoMap); err != nil {
 		return err
 	}
 
@@ -4962,54 +6114,69 @@ func (c *Context) writeOneModuleAction(module *moduleInfo, nw *ninjaWriter, head
 func (c *Context) writeAllSingletonActions(nw *ninjaWriter) error {
 	c.BeginEvent("singletons")
 	defer c.EndEvent("singletons")
-	headerTemplate := template.New("singletonHeader")
-	_, err := headerTemplate.Parse(singletonHeaderTemplate)
-	if err != nil {
-		// This is a programming error.
-		panic(err)
-	}
 
 	buf := bytes.NewBuffer(nil)
+	var ninjaBytes []byte
+	var err error
+	inMemoryWriter := bytes.NewBuffer(nil)
 
 	for _, info := range c.singletonInfo {
-		if len(info.actionDefs.variables)+len(info.actionDefs.rules)+len(info.actionDefs.buildDefs) == 0 {
-			continue
-		}
+		if info.incrementalRestored && !c.incrementalProviderTest {
+			// Read from the cache if the singleton is restored.
+			ninjaBytes, err = c.keyValueStoreCache.readNinjaStatements(info.buildActionCacheKey)
+			if err != nil {
+				return err
+			}
+		} else {
+			if len(info.actionDefs.variables)+len(info.actionDefs.rules)+len(info.actionDefs.buildDefs)+len(info.subninjas) == 0 {
+				continue
+			}
 
-		// Get the name of the factory function for the module.
-		factory := info.factory
-		factoryFunc := runtime.FuncForPC(reflect.ValueOf(factory).Pointer())
-		factoryName := factoryFunc.Name()
+			inMemoryWriter.Reset()
+			sWriter := newNinjaWriter(inMemoryWriter)
+			// Get the name of the factory function for the module.
+			factory := info.factory
+			factoryFunc := runtime.FuncForPC(reflect.ValueOf(factory).Pointer())
+			factoryName := factoryFunc.Name()
 
-		buf.Reset()
-		infoMap := map[string]interface{}{
-			"name":      info.name,
-			"goFactory": factoryName,
-		}
-		err = headerTemplate.Execute(buf, infoMap)
-		if err != nil {
-			return err
-		}
+			buf.Reset()
+			infoMap := map[string]interface{}{
+				"name":      info.name,
+				"goFactory": factoryName,
+			}
+			err = singletonHeaderTemplate.Execute(buf, infoMap)
+			if err != nil {
+				return err
+			}
 
-		err = nw.Comment(buf.String())
-		if err != nil {
-			return err
-		}
+			err = sWriter.Comment(buf.String())
+			if err != nil {
+				return err
+			}
 
-		err = nw.BlankLine()
-		if err != nil {
-			return err
-		}
+			err = sWriter.BlankLine()
+			if err != nil {
+				return err
+			}
 
-		err = c.writeLocalBuildActions(nw, &info.actionDefs)
-		if err != nil {
-			return err
-		}
+			err = c.writeLocalBuildActions(sWriter, &info.actionDefs)
+			if err != nil {
+				return err
+			}
 
-		err = nw.BlankLine()
-		if err != nil {
-			return err
+			err = c.writeSubninjas(sWriter, info.subninjas)
+
+			err = sWriter.BlankLine()
+			if err != nil {
+				return err
+			}
+			ninjaBytes = inMemoryWriter.Bytes()
+
+			if info.incrementalSupported {
+				c.keyValueStoreCache.writeNinjaStatements(info.buildActionCacheKey, ninjaBytes)
+			}
 		}
+		nw.writer.Write(ninjaBytes)
 	}
 
 	return nil
@@ -5029,6 +6196,10 @@ func (c *Context) EndEvent(name string) {
 
 func (c *Context) SetBeforePrepareBuildActionsHook(hookFn func() error) {
 	c.BeforePrepareBuildActionsHook = hookFn
+}
+
+func (c *Context) RestoredGlobMetrics() pathtools.RestoredGlobsMetrics {
+	return c.restoredGlobMetrics
 }
 
 // keyForPhonyCandidate gives a unique identifier for a set of deps.
@@ -5057,7 +6228,9 @@ func (c *Context) deduplicateOrderOnlyDeps(modules []*moduleInfo) *localBuildAct
 	defer c.EndEvent("deduplicate_order_only_deps")
 
 	var phonys []*buildDef
-	c.orderOnlyStringsCache = make(OrderOnlyStringsCache)
+	if c.orderOnlyStringsCache == nil {
+		c.orderOnlyStringsCache = make(OrderOnlyStringsCache)
+	}
 	c.orderOnlyStrings.Range(func(key uniquelist.UniqueList[string], info *orderOnlyStringsInfo) bool {
 		if info.dedup {
 			dedup := fmt.Sprintf("dedup-%x", keyForPhonyCandidate(key.ToSlice()))
@@ -5089,43 +6262,6 @@ func (c *Context) deduplicateOrderOnlyDeps(modules []*moduleInfo) *localBuildAct
 		})
 
 	return &localBuildActions{buildDefs: phonys}
-}
-
-func (c *Context) cacheModuleBuildActions(module *moduleInfo) {
-	var providers []CachedProvider
-	var providerHashes []ProviderHash
-
-	for i, p := range module.providers {
-		if p != nil && providerRegistry[i].mutator == "" {
-			providers = append(providers,
-				CachedProvider{
-					Id:    providerRegistry[i],
-					Value: &p,
-				})
-			providerHashes = append(providerHashes,
-				ProviderHash{
-					Id:   providerRegistry[i],
-					Hash: module.providerInitialValueHashes[i],
-				})
-		}
-	}
-
-	buildActionData := BuildActionCachedData{
-		InputHash:        module.buildActionInputHash,
-		ProviderHashes:   providerHashes,
-		OrderOnlyStrings: module.orderOnlyStrings,
-		GlobCache:        module.globCache,
-	}
-
-	providersData := ProviderCachedData{
-		Providers: providers,
-	}
-
-	err := errors.Join(c.buildActionsCache.writeBuildAction(c.EncContext, module.buildActionCacheKey, &buildActionData),
-		c.buildActionsCache.writeProviders(c.EncContext, module.buildActionCacheKey, &providersData))
-	if err != nil {
-		panic(err)
-	}
 }
 
 func (c *Context) writeLocalBuildActions(nw *ninjaWriter,
@@ -5508,11 +6644,9 @@ func (this *Context) InitializeModuleDebugInfoCollection(filename string) func()
 
 	this.moduleDebugDataChannel = make(chan []byte, 10)
 	var wg sync.WaitGroup
-	wg.Add(1)
 
-	go func() {
+	wg.Go(func() {
 		defer f.Close()
-		defer wg.Done()
 
 		needComma := false
 		f.WriteString("{\n\"modules\": [\n")
@@ -5527,7 +6661,7 @@ func (this *Context) InitializeModuleDebugInfoCollection(filename string) func()
 		}
 
 		f.WriteString("\n]\n}")
-	}()
+	})
 
 	return func() {
 		close(this.moduleDebugDataChannel)
@@ -5535,7 +6669,74 @@ func (this *Context) InitializeModuleDebugInfoCollection(filename string) func()
 	}
 }
 
-var fileHeaderTemplate = `******************************************************************************
+// getModule returns a module with the given name and variations, from the root namespace.
+// It will return nil if the module doesn't exist.
+func (c *Context) getModule(moduleName string, variant []Variation) *moduleInfo {
+	possibleDeps := c.moduleGroupFromName(
+		moduleName,
+		// Search in the root namespace, but soong's nameInterface implementation will allow
+		// using the //path:module syntax to specify other namespaces.
+		c.nameInterface.GetNamespace(newNamespaceContextFromFilename(".")),
+	)
+	if possibleDeps == nil {
+		return nil
+	}
+
+	var vm variationMap
+	for _, variation := range variant {
+		vm.set(variation.Mutator, variation.Variation)
+	}
+	for _, module := range possibleDeps.modules {
+		if module.variant.variations.equal(vm) {
+			return module
+		}
+	}
+	return nil
+}
+
+// RecordSandboxMetrics visits all the rules and records their sandboxing state in the metrics.
+func (c *Context) RecordSandboxMetrics(config any) {
+	sbConfig := config.(sandboxConfig)
+
+	if !sbConfig.IsActionSandboxedBuild() {
+		return
+	}
+	// We would get incorrect results if we recorded these metrics on an incremental analysis,
+	// as we wouldn't process all rules
+	if c.GetIncrementalAnalysis() {
+		return
+	}
+
+	metrics := &SandboxMetrics{}
+
+	for rule, def := range c.globalRules {
+		name := c.nameTracker.Rule(rule)
+		metrics.updateSandboxMetrics(name, def)
+	}
+
+	for module := range c.iterateAllVariants() {
+		for _, r := range module.actionDefs.rules {
+			name := r.fullName(nil)
+			metrics.updateSandboxMetrics(name, r.def_)
+		}
+	}
+
+	for _, info := range c.singletonInfo {
+		for _, r := range info.actionDefs.rules {
+			name := r.fullName(nil)
+			metrics.updateSandboxMetrics(name, r.def_)
+		}
+	}
+
+	c.sandboxMetrics = metrics
+}
+
+func (c *Context) GetSandboxMetrics() *SandboxMetrics {
+	return c.sandboxMetrics
+}
+
+var fileHeaderTemplate = template.Must(template.New("fileHeader").Parse(
+	`******************************************************************************
 ***            This file is generated and should not be edited             ***
 ******************************************************************************
 {{if .Pkgs}}
@@ -5544,20 +6745,22 @@ they were generated by the following Go packages:
 {{range .Pkgs}}
     {{.PkgName}} [from Go package {{.PkgPath}}]{{end}}{{end}}
 
-`
+`))
 
-var moduleHeaderTemplate = `# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+var moduleHeaderTemplate = template.Must(template.New("moduleHeader").Parse(
+	`# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 Module:  {{.name}}
 Variant: {{.variant}}
 Type:    {{.typeName}}
 Factory: {{.goFactory}}
 Defined: {{.pos}}
-`
+`))
 
-var singletonHeaderTemplate = `# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+var singletonHeaderTemplate = template.Must(template.New("singletonHeader").Parse(
+	`# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 Singleton: {{.name}}
 Factory:   {{.goFactory}}
-`
+`))
 
 func JoinPath(base, path string) string {
 	if filepath.IsAbs(path) {

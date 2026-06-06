@@ -1,13 +1,18 @@
 package proptools
 
 import (
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"text/scanner"
+
+	"github.com/google/blueprint/parser"
 )
 
-func mustHash(t *testing.T, data interface{}) uint64 {
+func mustHash(t *testing.T, data interface{}) Hash {
 	t.Helper()
-	result, err := CalculateHash(data)
+	result, err := CalculateHashReflection(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +50,7 @@ func TestHashingNonSerializableTypesFails(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			_, err := CalculateHash(testCase)
+			_, err := CalculateHashReflection(testCase)
 			if err == nil {
 				t.Fatal("Expected hashing error but didn't get one")
 			}
@@ -68,6 +73,10 @@ var hashTestCases = []struct {
 	{
 		name: "string",
 		data: "foo",
+	},
+	{
+		name: "empty string",
+		data: "",
 	},
 	{
 		name: "*string",
@@ -137,6 +146,16 @@ var hashTestCases = []struct {
 				},
 			},
 		},
+	}, {
+		name: "recursive pointer",
+		data: func() any {
+			type t struct {
+				p *t
+			}
+			v := &t{}
+			v.p = v
+			return v
+		}(),
 	},
 }
 
@@ -207,16 +226,220 @@ func TestContainsConfigurable(t *testing.T) {
 	}
 }
 
-func BenchmarkCalculateHash(b *testing.B) {
+func TestHashingDuplicatePointers(t *testing.T) {
+	str1 := "this is a hash test for pointers"
+	str2 := "this is a hash test for pointers"
+	data1 := struct {
+		f1 *string
+		f2 *string
+	}{
+		f1: &str1,
+		f2: &str1,
+	}
+	data2 := struct {
+		f1 *string
+		f2 *string
+	}{
+		f1: &str1,
+		f2: &str2,
+	}
+	hash1, err := CalculateHashReflection(data1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash2, err := CalculateHashReflection(data2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash1 != hash2 {
+		t.Errorf("hashing pointers to same string vs pointers to identical strings should be equal")
+	}
+
+}
+
+func TestHashBytes(t *testing.T) {
+	hash := Hash{0x1234567890ABCDEF}
+	bytes := hash.Bytes()
+	if len(bytes) != HashSize {
+		t.Fatalf("Expected %d bytes, got %d", HashSize, len(bytes))
+	}
+
+	expected := []byte{0xef, 0xcd, 0xab, 0x90, 0x78, 0x56, 0x34, 0x12}
+	if !slices.Equal(bytes, expected) {
+		t.Fatalf("Expected %#v, got %#v", expected, bytes)
+	}
+}
+
+func TestHashOfDifferentTypesIsDifferent(t *testing.T) {
+	type t1 struct {
+		s string
+	}
+	type t2 struct {
+		s string
+	}
+
+	s1 := t1{"foo"}
+	s2 := t2{"foo"}
+
+	h1, err := CalculateHashReflection(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := CalculateHashReflection(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if h1 == h2 {
+		t.Errorf("expected hashes of %#v and %#v to be different, got %v and %v", s1, s2, h1, h2)
+	}
+}
+
+func TestHashOfDifferentTypesInInterfaceIsDifferent(t *testing.T) {
+	type i struct {
+		v any
+	}
+	type t1 struct {
+		s string
+	}
+	type t2 struct {
+		s string
+	}
+
+	s1 := i{t1{"foo"}}
+	s2 := i{t2{"foo"}}
+
+	h1, err := CalculateHashReflection(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := CalculateHashReflection(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if h1 == h2 {
+		t.Errorf("expected hashes of %#v and %#v to be different, got %v and %v", s1, s2, h1, h2)
+	}
+}
+
+func BenchmarkCalculateHashReflection(b *testing.B) {
 	for _, testCase := range hashTestCases {
 		b.Run(testCase.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_, err := CalculateHash(testCase.data)
+				_, err := CalculateHashReflection(testCase.data)
 				if err != nil {
 					panic(err)
 				}
 			}
 		})
+	}
+}
+
+func TestHashCalculationExcludePosition(t *testing.T) {
+	instance1 := &parser.String{
+		LiteralPos: scanner.Position{
+			Line: 10,
+		},
+		Value: "-Wall",
+	}
+	instance2 := &parser.String{
+		LiteralPos: scanner.Position{
+			Line: 20,
+		},
+		Value: "-Wall",
+	}
+
+	hash1, _ := CalculateHashReflection(instance1)
+	hash2, _ := CalculateHashReflection(instance2)
+	if hash1 != hash2 {
+		t.Fatalf("Expect hash values to be equal: %d %d", hash1, hash2)
+	}
+}
+
+func TestCanContainConfigurableCache(t *testing.T) {
+	// Clear any pre-existing cache elements for a clean, isolated test!
+	canContainConfigurableCache.Range(func(key reflect.Type, value bool) bool {
+		canContainConfigurableCache.Delete(key)
+		return true
+	})
+
+	type typeNoConfigurable struct {
+		S string
+	}
+	type typeWithConfigurable struct {
+		S Configurable[string]
+	}
+
+	// 1. Verify Cache is initially empty
+	typ1 := reflect.TypeOf(typeNoConfigurable{})
+	if _, ok := canContainConfigurableCache.Load(typ1); ok {
+		t.Fatalf("Expected type cache to be empty for %v", typ1)
+	}
+
+	// 2. Execute first walk (should trigger cache population!)
+	got1 := CanContainConfigurable(typ1)
+	if got1 {
+		t.Errorf("Expected CanContainConfigurable to return false for %v", typ1)
+	}
+
+	// 3. Verify type is now cached as false!
+	val1, ok1 := canContainConfigurableCache.Load(typ1)
+	if !ok1 {
+		t.Fatalf("Expected type %v to be catted in cache", typ1)
+	}
+	if val1 != false {
+		t.Errorf("Expected cached value to be false, got %v", val1)
+	}
+
+	// 4. Verify configurable type cache
+	typ2 := reflect.TypeOf(typeWithConfigurable{})
+	got2 := CanContainConfigurable(typ2)
+	if !got2 {
+		t.Errorf("Expected CanContainConfigurable to return true for %v", typ2)
+	}
+	val2, ok2 := canContainConfigurableCache.Load(typ2)
+	if !ok2 {
+		t.Fatalf("Expected type %v to be catted in cache", typ2)
+	}
+	if val2 != true {
+		t.Errorf("Expected cached value to be true, got %v", val2)
+	}
+}
+
+func BenchmarkContainsConfigurable(b *testing.B) {
+	type complexStruct struct {
+		Field1 string
+		Field2 int
+		Field3 bool
+		Field4 []string
+		Field5 map[string]string
+		Nested struct {
+			A []int
+			B string
+			C bool
+		}
+	}
+	data := complexStruct{
+		Field1: "foo",
+		Field2: 42,
+		Field3: true,
+		Field4: []string{"bar", "baz"},
+		Field5: map[string]string{"a": "b"},
+		Nested: struct {
+			A []int
+			B string
+			C bool
+		}{
+			A: []int{1, 2, 3},
+			B: "qux",
+			C: false,
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ContainsConfigurable(data)
 	}
 }

@@ -204,6 +204,7 @@ func (s *SimpleNameInterface) Rename(oldName string, newName string, namespace N
 	s.modules[newName] = group
 	delete(s.modules, group.name)
 	group.name = newName
+	group.renamed = true
 	return nil
 }
 

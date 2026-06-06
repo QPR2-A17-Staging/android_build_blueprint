@@ -209,6 +209,8 @@ func (ctx *unpackContext) unpackToStruct(namePrefix string, structValue reflect.
 		fieldValue := structValue.Field(i)
 		field := structType.Field(i)
 
+		checkValidTags(field)
+
 		// In Go 1.7, runtime-created structs are unexported, so it's not
 		// possible to create an exported anonymous field with a generated
 		// type. So workaround this by special-casing "BlueprintEmbed" to
@@ -671,10 +673,14 @@ func propertyToValue(typ reflect.Type, property *parser.Property) (reflect.Value
 	case reflect.Int64:
 		b, ok := property.Value.(*parser.Int64)
 		if !ok {
-			return value, &UnpackError{
-				fmt.Errorf("can't assign %s value to int64 property %q",
-					property.Value.Type(), property.Name),
-				property.Value.Pos(),
+			if err := selectOnNonConfigurablePropertyError(property); err != nil {
+				return value, err
+			} else {
+				return value, &UnpackError{
+					fmt.Errorf("can't assign %s value to int64 property %q",
+						property.Value.Type(), property.Name),
+					property.Value.Pos(),
+				}
 			}
 		}
 		value = reflect.ValueOf(b.Value)

@@ -41,8 +41,10 @@ func ModuleTypeDocs(ctx *blueprint.Context, factories map[string]reflect.Value) 
 	pkgFiles := make(map[string][]string)
 	ctx.VisitDepsDepthFirst(primaryBuilder, func(module blueprint.Module) {
 		if info, ok := blueprint.SingletonModuleProvider(ctx, module, DocsPackageProvider); ok {
-			pkgFiles[info.PkgPath] = pathtools.PrefixPaths(info.Srcs,
-				filepath.Join(ctx.SrcDir(), ctx.ModuleDir(module)))
+			if _, exists := pkgFiles[info.PkgPath]; !exists {
+				pkgFiles[info.PkgPath] = pathtools.PrefixPaths(info.Srcs,
+					filepath.Join(ctx.SrcDir(), ctx.ModuleDir(module)))
+			}
 		}
 	})
 

@@ -25,7 +25,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+
+	"github.com/google/blueprint/prebuiltos"
 )
 
 var (
@@ -71,6 +74,25 @@ func main() {
 		} else {
 			fmt.Fprintln(os.Stderr, "error: Failed to locate GOROOT:", err)
 		}
+	}
+
+	prebuiltOs := prebuiltos.PrebuiltOS()
+	prebuiltPath := fmt.Sprintf("/src/prebuilts/build-tools/path/%[1]s:/src/prebuilts/build-tools/%[1]s/bin", prebuiltOs)
+	env := os.Environ()
+	for i, e := range env {
+		if pathVal, found := strings.CutPrefix(e, "PATH="); found {
+			// Prepend the sandboxed prebuilt tools path to the original host PATH.
+			// This ensures that:
+			// 1. Inside the sandbox: The mounted prebuilt tools are resolved first.
+			// 2. Outside the sandbox (non-sandboxed builds): The sandboxed path prefix (/src/...)
+			//    fails to resolve, but execution falls back gracefully to the original host PATH.
+			env[i] = "PATH=" + prebuiltPath + ":" + pathVal
+			cmd.Env = env
+			break
+		}
+	}
+	if cmd.Env == nil {
+		cmd.Env = append(env, "PATH="+prebuiltPath)
 	}
 
 	cmd.Stderr = os.Stderr
