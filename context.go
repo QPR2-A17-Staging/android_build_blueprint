@@ -2443,8 +2443,7 @@ func (c *Context) resolveDependencies(ctx context.Context, config interface{}) (
 }
 
 // Default dependencies handling.  If the module implements the (deprecated)
-// DynamicDependerModule interface then this set consists of the union of those
-// module names returned by its DynamicDependencies method and those added by calling
+// DynamicDependerModule interface then deps are added by calling
 // AddDependencies or AddVariationDependencies on DynamicDependencyModuleContext.
 func blueprintDepsMutator(ctx BottomUpMutatorContext) {
 	if dynamicDepender, ok := ctx.Module().(DynamicDependerModule); ok {
@@ -2454,13 +2453,11 @@ func blueprintDepsMutator(ctx BottomUpMutatorContext) {
 					ctx.error(newPanicErrorf(r, "DynamicDependencies for %s", ctx.moduleInfo()))
 				}
 			}()
-			dynamicDeps := dynamicDepender.DynamicDependencies(ctx)
+			dynamicDepender.DynamicDependencies(ctx)
 
 			if ctx.Failed() {
 				return
 			}
-
-			ctx.AddDependency(ctx.Module(), nil, dynamicDeps...)
 		}()
 	}
 }

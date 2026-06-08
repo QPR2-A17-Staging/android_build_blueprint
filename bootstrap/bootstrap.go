@@ -251,6 +251,12 @@ type bootstrapDependencies interface {
 
 var PluginDepTag = pluginDependencyTag{}
 
+type golangDependencyTag struct {
+	blueprint.BaseDependencyTag
+}
+
+var golangDeptag = golangDependencyTag{}
+
 func BootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
 	if pkg, ok := ctx.Module().(bootstrapDependencies); ok {
 		pkg.bootstrapDeps(ctx)
@@ -328,8 +334,8 @@ func (g *GoPackage) Properties() []interface{} {
 	return []interface{}{&g.properties}
 }
 
-func (g *GoPackage) DynamicDependencies(ctx blueprint.DynamicDependerModuleContext) []string {
-	return g.properties.Deps
+func (g *GoPackage) DynamicDependencies(ctx blueprint.DynamicDependerModuleContext) {
+	ctx.AddDependency(ctx.Module(), golangDeptag, g.properties.Deps...)
 }
 
 func (g *GoPackage) bootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
@@ -421,6 +427,10 @@ func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFla
 	transitiveSrcsBuilder := depset.NewBuilder[string](depset.POSTORDER)
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
+		tag := ctx.OtherModuleDependencyTag(module)
+		if tag != golangDeptag && tag != PluginDepTag {
+			return
+		}
 		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
 			incDir := info.PkgRoot
 			target := info.PackageTarget
@@ -505,8 +515,8 @@ func newGoBinaryModuleFactory() func() (blueprint.Module, []interface{}) {
 	}
 }
 
-func (g *GoBinary) DynamicDependencies(ctx blueprint.DynamicDependerModuleContext) []string {
-	return g.properties.Deps
+func (g *GoBinary) DynamicDependencies(ctx blueprint.DynamicDependerModuleContext) {
+	ctx.AddDependency(ctx.Module(), golangDeptag, g.properties.Deps...)
 }
 
 func (g *GoBinary) bootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
@@ -707,6 +717,10 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	var testDeps []string
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
+		tag := ctx.OtherModuleDependencyTag(module)
+		if tag != golangDeptag && tag != PluginDepTag {
+			return
+		}
 		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
 			testDeps = append(testDeps, info.TestTargets...)
 		}

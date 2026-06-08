@@ -207,12 +207,9 @@ func (m ModuleProxy) String() string {
 type DynamicDependerModule interface {
 	Module
 
-	// DynamicDependencies is called by the Context that created the
-	// DynamicDependerModule during its generate phase.  This call should return
-	// the list of module names that the DynamicDependerModule depends on
-	// dynamically.  Module names that already appear in the "deps" property may
-	// but do not need to be included in the returned list.
-	DynamicDependencies(DynamicDependerModuleContext) []string
+	// DynamicDependencies is called in order to add dependencies
+	// to the current module via the provided context.
+	DynamicDependencies(DynamicDependerModuleContext)
 }
 
 type EarlyModuleContext interface {
