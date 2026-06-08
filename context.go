@@ -188,6 +188,10 @@ type Context struct {
 	// set by SetAllowMissingDependencies
 	allowMissingDependencies bool
 
+	// set by SetIsUnitTest, used to relax certain checks
+	// when running a unit test
+	isUnitTest bool
+
 	// set during PrepareBuildActions
 	nameTracker     *nameTracker
 	liveGlobals     *liveTracker
@@ -1459,6 +1463,17 @@ func (c *Context) SetIgnoreUnknownModuleTypes(ignoreUnknownModuleTypes bool) {
 // for missing dependencies.
 func (c *Context) SetAllowMissingDependencies(allowMissingDependencies bool) {
 	c.allowMissingDependencies = allowMissingDependencies
+}
+
+// SetIsUnitTest changes the behavior of Blueprint to relax certain checks
+// when running unit tests.
+func (c *Context) SetIsUnitTest(isUnitTest bool) {
+	c.isUnitTest = isUnitTest
+}
+
+// IsUnitTest returns if this blueprint run is part of a unit test.
+func (c *Context) IsUnitTest() bool {
+	return c.isUnitTest
 }
 
 func (c *Context) SetModuleListFile(listFile string) {
