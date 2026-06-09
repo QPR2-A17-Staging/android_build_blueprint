@@ -686,7 +686,8 @@ type ruleFunc struct {
 	paramsFunc func(interface{}) (RuleParams, error)
 	argNames   map[string]bool
 	scope_     *basicScope
-	sync.Mutex // protects scope_ during lazy creation
+	def_       *ruleDef
+	sync.Mutex // protects scope_ and def_ during lazy creation
 }
 
 // RuleFunc returns a Rule whose value is determined by a function that takes a
@@ -758,15 +759,21 @@ func (r *ruleFunc) fullName(pkgNames map[*packageContext]string) string {
 }
 
 func (r *ruleFunc) def(config interface{}) (*ruleDef, error) {
+	r.Lock()
+	defer r.Unlock()
+	if r.def_ != nil {
+		return r.def_, nil
+	}
 	params, err := r.paramsFunc(config)
 	if err != nil {
 		return nil, err
 	}
 
-	def, err := parseRuleParams(config, r.scope(), &params)
+	def, err := parseRuleParams(config, r.scopeUnlocked(), &params)
 	if err != nil {
 		panic(fmt.Errorf("error parsing RuleParams for %s: %s", r, err))
 	}
+	r.def_ = def
 	return def, nil
 }
 
@@ -777,6 +784,10 @@ func (r *ruleFunc) scope() *basicScope {
 	r.Lock()
 	defer r.Unlock()
 
+	return r.scopeUnlocked()
+}
+
+func (r *ruleFunc) scopeUnlocked() *basicScope {
 	if r.scope_ == nil {
 		r.scope_ = makeRuleScope(r.pctx.scope, r.argNames)
 	}
