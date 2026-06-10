@@ -38,6 +38,8 @@ var (
 	pluginGenSrcCmd = pctx.StaticVariable("pluginGenSrcCmd", filepath.Join("$ToolDir", "loadplugins"))
 	gobGenCmd       = pctx.StaticVariable("gobGenCmd", filepath.Join("$ToolDir", "gob_gen"))
 
+	goToolchainTarget = "go_toolchain"
+
 	_ = pctx.VariableFunc("toybox", func(ctx blueprint.VariableFuncContext, config interface{}) (string, error) {
 		return filepath.Join("prebuilts/build-tools", prebuiltos.PrebuiltOS(), "bin/toybox"), nil
 	})
@@ -62,24 +64,24 @@ var (
 	compile = pctx.StaticRule("compile",
 		blueprint.RuleParams{
 			Command: "GOROOT='$goRoot' $compileCmd $parallelCompile -o $out.tmp " +
-				"$debugFlags -p $pkgPath -trimpath $$(${toybox} pwd) -complete -importcfg $importcfg $embedFlags -pack $in && " +
+				"$debugFlags -p $pkgPath -trimpath $$(${toybox} pwd) -complete $incFlags $embedFlags -pack $in && " +
 				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
 			CommandDeps: []string{"$compileCmd", "${toybox}"},
 			Description: "compile $out",
 			Restat:      true,
 		},
-		"pkgPath", "importcfg", "embedFlags")
+		"pkgPath", "incFlags", "embedFlags")
 
 	// See comment on compile rule for why $toybox is explicitly prefixed.
 	link = pctx.StaticRule("link",
 		blueprint.RuleParams{
-			Command: "GOROOT='$goRoot' $linkCmd -o $out.tmp -importcfg $importcfg $in && " +
+			Command: "GOROOT='$goRoot' $linkCmd -o $out.tmp $libDirFlags $in && " +
 				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
 			CommandDeps: []string{"$linkCmd", "${toybox}"},
 			Description: "link $out",
 			Restat:      true,
 		},
-		"importcfg")
+		"libDirFlags")
 
 	goTestMain = pctx.StaticRule("gotestmain",
 		blueprint.RuleParams{
@@ -172,14 +174,6 @@ var (
 	})
 )
 
-type builderContext interface {
-	// Build creates a new ninja build statement.
-	Build(pctx blueprint.PackageContext, params blueprint.BuildParams)
-
-	// Config returns the config object that was passed to Context.PrepareBuildActions.
-	Config() interface{}
-}
-
 var (
 	// echoEscaper escapes a string such that passing it to "echo -e" will produce the input value.
 	echoEscaper = strings.NewReplacer(
@@ -207,7 +201,7 @@ func shardString(s string, shardSize int) []string {
 
 // writeFileRule creates a ninja rule to write contents to a file.  The contents will be
 // escaped so that the file contains exactly the contents passed to the function.
-func writeFileRule(ctx builderContext, outputFile string, content string) {
+func writeFileRule(ctx blueprint.ModuleContext, outputFile string, content string) {
 	// This is MAX_ARG_STRLEN subtracted with some safety to account for shell escapes
 	const SHARD_SIZE = 131072 - 10000
 
@@ -270,19 +264,16 @@ func BootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
 }
 
 // @auto-generate: gob
-type GoPackageArchiveInfo struct {
-	PkgPath     string
-	ArchiveFile string
-}
-
-// @auto-generate: gob
 type PackageInfo struct {
-	Archive     GoPackageArchiveInfo
-	TestTargets []string
-	DirectSrcs  []string
+	PkgPath       string
+	PkgRoot       string
+	PackageTarget string
+	TestTargets   []string
+	DirectSrcs    []string
 
-	TransitivePkgs depset.DepSet[GoPackageArchiveInfo]
-	TransitiveSrcs depset.DepSet[string]
+	TransitivePkgRoot       depset.DepSet[string]
+	TransitivePackageTarget depset.DepSet[string]
+	TransitiveSrcs          depset.DepSet[string]
 }
 
 var PackageProvider = blueprint.NewProvider[*PackageInfo]()
@@ -411,28 +402,28 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		return
 	}
 
-	directPackages, transitivePackages, depsSrcs := collectGoDeps(ctx)
-
+	incFlags, deps, _, _, transitivePkgRoot, transitivePackageTarget, depsSrcs := collectGoDeps(ctx)
 	buildGoPackage(ctx, pkgRoot, g.properties.PkgPath, archiveFile,
-		srcs, genSrcs, g.properties.EmbedSrcs, directPackages, depsSrcs.ToList())
+		srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, depsSrcs.ToList())
 
 	blueprint.SetProvider(ctx, PackageProvider, &PackageInfo{
-		Archive: GoPackageArchiveInfo{
-			PkgPath:     g.properties.PkgPath,
-			ArchiveFile: archiveFile,
-		},
-		TestTargets: testResultFile,
-		DirectSrcs:  pathtools.PrefixPaths(srcs, ctx.ModuleDir()),
+		PkgPath:       g.properties.PkgPath,
+		PkgRoot:       pkgRoot,
+		PackageTarget: archiveFile,
+		TestTargets:   testResultFile,
+		DirectSrcs:    pathtools.PrefixPaths(srcs, ctx.ModuleDir()),
 
-		TransitivePkgs: transitivePackages,
-		TransitiveSrcs: depsSrcs,
+		TransitivePkgRoot:       transitivePkgRoot,
+		TransitivePackageTarget: transitivePackageTarget,
+		TransitiveSrcs:          depsSrcs,
 	})
 }
 
-func collectGoDeps(ctx blueprint.ModuleContext) (directPackages []GoPackageArchiveInfo,
-	transitivePackages depset.DepSet[GoPackageArchiveInfo], transitiveSrcs depset.DepSet[string]) {
+func collectGoDeps(ctx blueprint.ModuleContext) (incFlags, incFlagsDeps, linkFlags, linkFlagsDeps []string,
+	transitivePkgRoot, transitivePackageTarget, transitiveSrcs depset.DepSet[string]) {
 
-	transitivePackagesBuilder := depset.NewBuilder[GoPackageArchiveInfo](depset.POSTORDER)
+	transitivePkgRootBuilder := depset.NewBuilder[string](depset.POSTORDER)
+	transitivePackageTargetBuilder := depset.NewBuilder[string](depset.POSTORDER)
 	transitiveSrcsBuilder := depset.NewBuilder[string](depset.POSTORDER)
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
@@ -441,14 +432,24 @@ func collectGoDeps(ctx blueprint.ModuleContext) (directPackages []GoPackageArchi
 			return
 		}
 		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
-			directPackages = append(directPackages, info.Archive)
-			transitivePackagesBuilder.Direct(info.Archive).Transitive(info.TransitivePkgs)
+			incDir := info.PkgRoot
+			target := info.PackageTarget
+			incFlags = append(incFlags, "-I "+incDir)
+			incFlagsDeps = append(incFlagsDeps, target)
+			transitivePkgRootBuilder.Direct(info.PkgRoot).Transitive(info.TransitivePkgRoot)
+			transitivePackageTargetBuilder.Direct(info.PackageTarget).Transitive(info.TransitivePackageTarget)
 			transitiveSrcsBuilder.Direct(info.DirectSrcs...).Transitive(info.TransitiveSrcs)
 		}
 	})
 
-	transitivePackages = transitivePackagesBuilder.Build()
+	transitivePkgRoot = transitivePkgRootBuilder.Build()
+	transitivePackageTarget = transitivePackageTargetBuilder.Build()
 	transitiveSrcs = transitiveSrcsBuilder.Build()
+
+	linkFlagsDeps = transitivePackageTarget.ToList()
+	for _, libDir := range transitivePkgRoot.ToList() {
+		linkFlags = append(linkFlags, "-L "+libDir)
+	}
 	return
 }
 
@@ -582,22 +583,21 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
 		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
-	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, directPackages, transitiveSrcs.ToList())
+	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
-	linkImportcfgFile := aoutFile + ".importcfg"
-	linkDeps := buildImportcfgFile(ctx, linkImportcfgFile, transitivePackages.ToList(), true)
-	linkDeps = append(linkDeps, linkImportcfgFile)
+	linkArgs := map[string]string{}
+	if len(linkFlags) > 0 {
+		linkArgs["libDirFlags"] = strings.Join(linkFlags, " ")
+	}
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      link,
 		Outputs:   []string{aoutFile},
 		Inputs:    []string{archiveFile},
-		Implicits: linkDeps,
-		Args: map[string]string{
-			"importcfg": linkImportcfgFile,
-		},
+		Implicits: append(linkFlagsDeps, goToolchainPhony()),
+		Args:      linkArgs,
 	})
 
 	g.outputFile = aoutFile
@@ -631,7 +631,7 @@ func buildGoPluginLoader(ctx blueprint.ModuleContext, pkgPath, pluginSrc string)
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
 			if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
-				pluginPaths = append(pluginPaths, info.Archive.PkgPath)
+				pluginPaths = append(pluginPaths, info.PkgPath)
 			}
 		}
 	})
@@ -670,82 +670,20 @@ func generateEmbedcfgFile(ctx blueprint.ModuleContext, files []string, srcDir st
 	writeFileRule(ctx, embedcfgFile, string(embedcfgData))
 }
 
-func buildImportcfgFile(ctx builderContext, out string, packages []GoPackageArchiveInfo, includeStdlib bool) []string {
-	seen := make(map[string]string)
-	var errors []string
-	uniquePackages := make([]GoPackageArchiveInfo, 0, len(packages))
-	for _, dep := range packages {
-		if _, ok := seen[dep.PkgPath]; !ok {
-			seen[dep.PkgPath] = dep.ArchiveFile
-			uniquePackages = append(uniquePackages, dep)
-		} else if seen[dep.PkgPath] == dep.ArchiveFile {
-			// Ignore duplicate packages for now. One example of a duplicate is soong_build depends
-			// on soong-provenance, but soong-provenance is a plugin_for soong_build. We should change
-			// go compilation so that plugin_for dependencies are not used for compilation, only linking.
-		} else if strings.Contains(dep.PkgPath, "mediatek") || strings.Contains(dep.PkgPath, "bob-build") {
-			// Some vendors have multiple modules that use the same go package name, ignore them for now.
-		} else {
-			errors = append(errors, fmt.Sprintf("Duplicate pkgpath %s for output file %s found:\n  %s\n  %s", dep.PkgPath, out, seen[dep.PkgPath], dep.ArchiveFile))
-		}
-	}
-	if len(errors) > 0 {
-		panic(strings.Join(errors, "\n"))
-	}
-	packages = uniquePackages
-
-	deps := make([]string, 0, len(packages))
-	contentsLen := 0
-	for _, dep := range packages {
-		contentsLen += len(dep.PkgPath) + len(dep.ArchiveFile) + 14
-	}
-	var importcfgContents strings.Builder
-	importcfgContents.Grow(contentsLen)
-	for _, dep := range packages {
-		deps = append(deps, dep.ArchiveFile)
-		importcfgContents.WriteString("packagefile ")
-		importcfgContents.WriteString(dep.PkgPath)
-		importcfgContents.WriteString("=")
-		importcfgContents.WriteString(dep.ArchiveFile)
-		importcfgContents.WriteString("\n")
-	}
-	if importcfgContents.Len() != contentsLen {
-		panic("Invalid length calculation")
-	}
-
-	if includeStdlib {
-		stdlibFile, stdlibDeps := stdlibImportcfgPath(ctx.Config().(BootstrapConfig))
-		tmpFile := out + ".without_stdlib"
-		writeFileRule(ctx, tmpFile, importcfgContents.String())
-		ctx.Build(pctx, blueprint.BuildParams{
-			Rule:    cat,
-			Outputs: []string{out},
-			Inputs:  []string{tmpFile, stdlibFile},
-		})
-		deps = append(deps, stdlibDeps)
-		return deps
-	} else {
-		writeFileRule(ctx, out, importcfgContents.String())
-	}
-	return deps
-}
-
 func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string,
-	directDeps []GoPackageArchiveInfo, transitiveSrcs []string) {
-
-	var deps []string
-
-	importcfgFile := archiveFile + ".importcfg"
-	deps = append(deps, buildImportcfgFile(ctx, importcfgFile, directDeps, true)...)
-	deps = append(deps, importcfgFile)
+	incFlags []string, deps []string, transitiveSrcs []string) {
 
 	srcDir := moduleSrcDir(ctx)
 	srcFiles := pathtools.PrefixPaths(srcs, srcDir)
 	srcFiles = append(srcFiles, genSrcs...)
 
 	compileArgs := map[string]string{
-		"pkgPath":   pkgPath,
-		"importcfg": importcfgFile,
+		"pkgPath": pkgPath,
+	}
+
+	if len(incFlags) > 0 {
+		compileArgs["incFlags"] = strings.Join(incFlags, " ")
 	}
 
 	if len(embedSrcs) > 0 {
@@ -768,7 +706,7 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 		Rule:        compile,
 		Outputs:     []string{archiveFile},
 		Inputs:      srcFiles,
-		Implicits:   deps,
+		Implicits:   append(deps, goToolchainPhony()),
 		Args:        compileArgs,
 		Validations: validations,
 	})
@@ -825,10 +763,10 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 	testBinary := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
 
-	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
+	incFlags, deps, linkFlags, linkFlagsDeps, _, _, transitiveSrcs := collectGoDeps(ctx)
 
 	buildGoPackage(ctx, testRoot, pkgPath, testPkgArchive,
-		append(srcs, testSrcs...), genSrcs, embedSrcs, directPackages, transitiveSrcs.ToList())
+		append(srcs, testSrcs...), genSrcs, embedSrcs, incFlags, deps, transitiveSrcs.ToList())
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:    goTestMain,
@@ -839,40 +777,27 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		},
 	})
 
-	testMainImportcfg := testArchive + ".importcfg"
-	compileMainDeps := buildImportcfgFile(ctx, testMainImportcfg, []GoPackageArchiveInfo{{
-		PkgPath:     pkgPath,
-		ArchiveFile: testPkgArchive,
-	}}, true)
-	compileMainDeps = append(compileMainDeps, testMainImportcfg)
+	linkFlagsDeps = append([]string{testPkgArchive}, linkFlagsDeps...)
+	linkFlags = append([]string{"-L " + testRoot}, linkFlags...)
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      compile,
 		Outputs:   []string{testArchive},
 		Inputs:    []string{mainFile},
-		Implicits: compileMainDeps,
+		Implicits: []string{testPkgArchive, goToolchainPhony()},
 		Args: map[string]string{
-			"pkgPath":   "main",
-			"importcfg": testMainImportcfg,
+			"pkgPath":  "main",
+			"incFlags": "-I " + testRoot,
 		},
 	})
-
-	transitivePackages2 := append(transitivePackages.ToList(), GoPackageArchiveInfo{
-		PkgPath:     pkgPath,
-		ArchiveFile: testPkgArchive,
-	})
-
-	linkImportcfgFile := testBinary + ".importcfg"
-	linkDeps := buildImportcfgFile(ctx, linkImportcfgFile, transitivePackages2, true)
-	linkDeps = append(linkDeps, linkImportcfgFile)
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      link,
 		Outputs:   []string{testBinary},
 		Inputs:    []string{testArchive},
-		Implicits: linkDeps,
+		Implicits: append(linkFlagsDeps, goToolchainPhony()),
 		Args: map[string]string{
-			"importcfg": linkImportcfgFile,
+			"libDirFlags": strings.Join(linkFlags, " "),
 		},
 	})
 
@@ -913,8 +838,9 @@ func newSingletonFactory() func() blueprint.Singleton {
 }
 
 func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
-
-	createStdlibImportcfg(ctx)
+	// Create the go_toolchain phony rule in a singleton to ensure deterministic
+	// Ninja file generation regardless of parallel module evaluation order.
+	emitGoToolchainPhony(ctx)
 
 	// Find the module that's marked as the "primary builder", which means it's
 	// creating the binary that we'll use to generate the non-bootstrap
@@ -939,7 +865,7 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 			}
 
 			if packageInfo, ok := blueprint.SingletonModuleProvider(ctx, module, PackageProvider); ok {
-				blueprintGoPackages = append(blueprintGoPackages, packageInfo.Archive.ArchiveFile)
+				blueprintGoPackages = append(blueprintGoPackages, packageInfo.PackageTarget)
 				blueprintTests = append(blueprintTests, packageInfo.TestTargets...)
 			}
 		}
@@ -1081,44 +1007,44 @@ func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
 	return tools
 }
 
-func createStdlibImportcfg(ctx blueprint.SingletonContext) {
+func goToolchainPhony() string {
+	return goToolchainTarget
+}
+
+func emitGoToolchainPhony(ctx blueprint.SingletonContext) {
 	goroot := goRoot()
 	osArch := runtime.GOOS + "_" + runtime.GOARCH
-	stdlibRoot := filepath.Join(goroot, "pkg", osArch)
 
-	glob := filepath.Join(stdlibRoot, "**/*.a")
-	files, err := ctx.GlobWithDeps(glob, nil)
-	if err != nil {
-		ctx.Errorf("Failed to glob %s: %s", glob, err)
-		return
+	// Exclude Go race detector precompiled objects (e.g. linux_amd64_race)
+	// which are not needed for standard bootstrap builds. We also exclude
+	// pkg/tool here since specific rules add the exact binary as an implicit dep.
+	//
+	// The expected structure of GOROOT/pkg is:
+	//   include/        <-- Headers
+	//   linux_amd64/    <-- Standard library .a files
+	//   linux_amd64_race/ (Excluded)
+	//   tool/           (Excluded)
+	pathsToGlob := []string{
+		"pkg/include/**/*",
+		"pkg/" + osArch + "/**/*",
 	}
 
-	var pkgs []GoPackageArchiveInfo
-	for _, f := range files {
-		rel, err := filepath.Rel(stdlibRoot, f)
-		if err != nil || !filepath.IsLocal(rel) {
-			ctx.Errorf("Failed to get relative path for %s: %s", f, err)
-			continue
+	var inputs []string
+	for _, p := range pathsToGlob {
+		files, err := ctx.GlobWithDeps(filepath.Join(goroot, p), nil)
+		if err != nil {
+			panic(fmt.Errorf("Failed to glob GOROOT %q subpath %q: %s", goroot, p, err))
 		}
-		// Go import paths always use forward slashes, even on Windows.
-		rel = strings.ReplaceAll(rel, `\`, `/`)
-		pkgPath := strings.TrimSuffix(rel, ".a")
-		pkgs = append(pkgs, GoPackageArchiveInfo{
-			PkgPath:     pkgPath,
-			ArchiveFile: f,
-		})
+		for _, f := range files {
+			if !strings.HasSuffix(f, "/") {
+				inputs = append(inputs, f)
+			}
+		}
 	}
-
-	file, phony := stdlibImportcfgPath(ctx.Config().(BootstrapConfig))
-	deps := buildImportcfgFile(ctx, file, pkgs, false)
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:    blueprint.Phony,
-		Outputs: []string{phony},
-		Inputs:  deps,
+		Outputs: []string{goToolchainTarget},
+		Inputs:  inputs,
 	})
-}
-
-func stdlibImportcfgPath(config BootstrapConfig) (string, string) {
-	return filepath.Join(config.SoongOutDir(), "stdlib.importcfg"), "stdlibImportcfgDeps"
 }
