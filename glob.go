@@ -51,6 +51,15 @@ func (c *Context) glob(pattern string, excludes []string) ([]string, error) {
 
 	key := globToKey(pattern, excludes)
 
+	// Prevent whole-tree globs because they are very slow.
+	// Exempt unit tests because there are many existing unit tests that place modules at the root
+	// of the virtual filesystem, which leads to whole-tree globs.
+	if !c.IsUnitTest() {
+		if strings.HasPrefix(pattern, "**") || strings.HasPrefix(pattern, "./**") {
+			return nil, fmt.Errorf("Whole-tree glob not allowed: %s", pattern)
+		}
+	}
+
 	// Try to get existing glob from the stored results, compute it otherwise
 	entry, exists := c.globs.LoadOrCompute(key, func() globsMapEntry {
 		// Check if the glob was restored from the cache
