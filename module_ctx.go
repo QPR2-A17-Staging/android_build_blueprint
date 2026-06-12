@@ -1014,6 +1014,10 @@ type BottomUpMutatorContext interface {
 	// This method will pause until the new dependencies have had the current mutator called on them.
 	AddDependency(module Module, tag DependencyTag, name ...string) []ModuleProxy
 
+	// Similar to AddDependency, but accepts a predicate to determine if the dependency should be added to deps.
+	// This is experimental, and might be removed in the future.
+	AddDependencyIf(module Module, tag DependencyTag, predicate AddDependencyPredicate, name ...string) []ModuleProxy
+
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
 	// correctly for all future mutator passes.  All reverse dependencies for a destination module are
@@ -1130,12 +1134,47 @@ func (mctx *mutatorContext) AddDependency(module Module, tag DependencyTag, deps
 	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
 		modInfo := module.info()
-		di, errs := mctx.context.addVariationDependency(modInfo, mctx.mutator, mctx.config, nil, tag, dep, false)
+		di, errs := mctx.context.addVariationDependency(modInfo, mctx.mutator, mctx.config, nil, tag, dep, false, nil)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
 		if !mctx.pause(di) {
 			// Pausing not supported by this mutator, new dependencies can't be returned.
+			di = nil
+		}
+		finalDepInfo := di
+		if di != nil && di.createdOnDemand {
+			modInfo.directDeps = append(modInfo.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
+			modInfo.newOnDemandReverseDeps = append(modInfo.newOnDemandReverseDeps, reverseDep{
+				module: modInfo,
+				dep: depInfo{
+					di.createdOnDemandReplaceWith,
+					tag,
+				},
+			})
+			finalDepInfo = di.createdOnDemandReplaceWith
+		}
+		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
+	}
+	return depInfos
+}
+
+type AddDependencyPredicate func(from Module, to Module) bool
+
+func (mctx *mutatorContext) AddDependencyIf(module Module, tag DependencyTag, predicate AddDependencyPredicate, deps ...string) []ModuleProxy {
+	depInfos := make([]ModuleProxy, 0, len(deps))
+	for _, dep := range deps {
+		modInfo := module.info()
+		di, errs := mctx.context.addVariationDependency(modInfo, mctx.mutator, mctx.config, nil, tag, dep, false, predicate)
+		if len(errs) > 0 {
+			mctx.errs = append(mctx.errs, errs...)
+		}
+		if !mctx.pause(di) {
+			// Pausing not supported by this mutator, new dependencies can't be returned.
+			di = nil
+		}
+		if di != nil && di.createdOnDemand && !predicate(module, di.logicModule) {
+			// Dependency variant exists, but does not match the requested predicate.
 			di = nil
 		}
 		finalDepInfo := di
@@ -1230,7 +1269,7 @@ func (mctx *mutatorContext) AddVariationDependencies(variations []Variation, tag
 
 	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
-		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, false)
+		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, false, nil)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
@@ -1260,7 +1299,7 @@ func (mctx *mutatorContext) AddFarVariationDependencies(variations []Variation, 
 
 	depInfos := make([]ModuleProxy, 0, len(deps))
 	for _, dep := range deps {
-		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, true)
+		di, errs := mctx.context.addVariationDependency(mctx.module, mctx.mutator, mctx.config, variations, tag, dep, true, nil)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
