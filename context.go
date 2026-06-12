@@ -3758,8 +3758,7 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 							targetMap[baseName] = true
 							foundCount++
 						}
-						// TODO(b/514722897): remove this workaround for prebuilt modules.
-					} else if supportMap[m.name] || strings.HasPrefix(m.name, "prebuilt_") {
+					} else if supportMap[m.name] {
 						m.passive = false
 						requested = append(requested, m.modules...)
 					} else {
