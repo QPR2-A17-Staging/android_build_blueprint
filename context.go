@@ -724,8 +724,7 @@ type moduleInfo struct {
 	createdOnDemandIncompatible    bool
 	createdOnDemandSupportedSplits []TransitionInfo
 	// Index used for sorting primary and on-demand variants. Special-cased to android's image mutator for now.
-	sortIndex      int
-	newlyActivated bool
+	sortIndex int
 }
 
 type providerInfo struct {
@@ -3915,7 +3914,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		if module.splitModules != nil {
 			panic("split module found in sorted module list")
 		}
-		if module.createdOnDemand || module.newlyActivated {
+		if module.createdOnDemand {
 			// Send a request to the main coordinator goroutine to check
 			// if the previous mutators need to be run on this on demand variant.
 			// This allows the coordinator goroutine to dedupe processing if necessary.
@@ -3945,7 +3944,6 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 				pause(moduleReplaceWith)
 			}
 			module.createdOnDemandReplaceWith = moduleReplaceWith
-			module.newlyActivated = false
 			return false
 		}
 
