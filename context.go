@@ -764,6 +764,7 @@ type commonIncrementalInfo struct {
 	hasUnrestoredProvider []atomic.Bool
 	providerRestoreLock   sync.Mutex
 	buildActionCacheKey   *DataCacheKey
+	globCacheLock         sync.Mutex
 	globCache             []globResultCache
 	providerInfo
 }
