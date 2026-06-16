@@ -586,9 +586,11 @@ func (d *baseModuleContext) GlobWithDeps(pattern string,
 			Excludes: excludes,
 			Result:   hash,
 		}
+		d.module.globCacheLock.Lock()
 		if !slices.ContainsFunc(d.module.globCache, func(entry globResultCache) bool { return entry.equal(cacheResult) }) {
 			d.module.globCache = append(d.module.globCache, cacheResult)
 		}
+		d.module.globCacheLock.Unlock()
 	}
 	return result, err
 }

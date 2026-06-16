@@ -519,11 +519,13 @@ func (s *singletonContext) GlobWithDeps(pattern string, excludes []string) ([]st
 		if err != nil {
 			panic(newPanicErrorf(err, "failed to calculate hash for glob result: %s", s.singleton.name))
 		}
+		s.singleton.globCacheLock.Lock()
 		s.singleton.globCache = append(s.singleton.globCache, globResultCache{
 			Pattern:  pattern,
 			Excludes: excludes,
 			Result:   hash,
 		})
+		s.singleton.globCacheLock.Unlock()
 	}
 	return result, err
 }
