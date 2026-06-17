@@ -21,27 +21,12 @@ func init() {
 func (r globResultCache) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	var err error
 
-	if err = gobtools.EncodeString(buf, r.Pattern); err != nil {
+	if err = r.Args.Encode(ctx, buf); err != nil {
 		return err
 	}
 
-	if r.Excludes == nil {
-		if err = gobtools.EncodeInt(buf, -1); err != nil {
-			return err
-		}
-	} else {
-		if err = gobtools.EncodeInt(buf, len(r.Excludes)); err != nil {
-			return err
-		}
-		for val1 := 0; val1 < len(r.Excludes); val1++ {
-			if err = gobtools.EncodeString(buf, r.Excludes[val1]); err != nil {
-				return err
-			}
-		}
-	}
-
-	for val2 := 0; val2 < len(r.Result); val2++ {
-		if err = gobtools.EncodeUint64(buf, r.Result[val2]); err != nil {
+	for val1 := 0; val1 < len(r.Result); val1++ {
+		if err = gobtools.EncodeUint64(buf, r.Result[val1]); err != nil {
 			return err
 		}
 	}
@@ -50,21 +35,16 @@ func (r globResultCache) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) erro
 
 func (r globResultCache) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":blueprint.globResultCache")
-	hasher.WriteInt(3)
-	hasher.WriteString(":.string")
-	hasher.WriteString(r.Pattern)
-	hasher.WriteString(":.[]string")
-	hasher.WriteInt(len(r.Excludes))
-	for val1 := 0; val1 < len(r.Excludes); val1++ {
-		hasher.WriteString(":.string")
-		hasher.WriteString(r.Excludes[val1])
+	hasher.WriteInt(2)
+	if err := r.Args.CustomHash(hasher); err != nil {
+		return err
 	}
 	hasher.WriteString(":blueprint.proptools.Hash")
 	hasher.WriteString(":.[1]uint64")
 	hasher.WriteInt(len(r.Result))
-	for val2 := 0; val2 < len(r.Result); val2++ {
+	for val1 := 0; val1 < len(r.Result); val1++ {
 		hasher.WriteString(":.uint64")
-		hasher.WriteUint64(uint64(r.Result[val2]))
+		hasher.WriteUint64(uint64(r.Result[val1]))
 	}
 	return nil
 }
@@ -72,28 +52,12 @@ func (r globResultCache) CustomHash(hasher *proptools.Hasher) error {
 func (r *globResultCache) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 	var err error
 
-	err = gobtools.DecodeString(buf, &r.Pattern)
-	if err != nil {
+	if err = r.Args.Decode(ctx, buf); err != nil {
 		return err
 	}
 
-	var val3 int
-	err = gobtools.DecodeInt(buf, &val3)
-	if err != nil {
-		return err
-	}
-	if val3 != -1 {
-		r.Excludes = make([]string, val3)
-		for val4 := 0; val4 < int(val3); val4++ {
-			err = gobtools.DecodeString(buf, &r.Excludes[val4])
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	for val8 := 0; val8 < len(r.Result); val8++ {
-		err = gobtools.DecodeUint64(buf, &r.Result[val8])
+	for val4 := 0; val4 < len(r.Result); val4++ {
+		err = gobtools.DecodeUint64(buf, &r.Result[val4])
 		if err != nil {
 			return err
 		}

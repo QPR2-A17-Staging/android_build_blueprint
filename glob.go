@@ -28,35 +28,27 @@ import (
 	"github.com/google/blueprint/pathtools"
 )
 
-func verifyGlob(key globKey, pattern string, excludes []string, g pathtools.GlobResult) {
-	if pattern != g.Pattern {
-		panic(fmt.Errorf("Mismatched patterns %q and %q for glob key %q", pattern, g.Pattern, key))
-	}
-	if len(excludes) != len(g.Excludes) {
-		panic(fmt.Errorf("Mismatched excludes %v and %v for glob key %q", excludes, g.Excludes, key))
-	}
-
-	for i := range excludes {
-		if g.Excludes[i] != excludes[i] {
-			panic(fmt.Errorf("Mismatched excludes %v and %v for glob key %q", excludes, g.Excludes, key))
-		}
+func verifyGlob(key globKey, args pathtools.GlobArgs, g pathtools.GlobResult) {
+	if !args.Equal(g.Args) {
+		panic(fmt.Errorf("Mismatched glob arguments %v and %v for glob key %q", args, g.Args, key.String()))
 	}
 }
 
-func (c *Context) glob(pattern string, excludes []string) ([]string, error) {
+func (c *Context) glob(args pathtools.GlobArgs) ([]string, error) {
+
 	// Sort excludes so that two globs with the same excludes in a different order reuse the same
 	// key.  Make a copy first to avoid modifying the caller's version.
-	excludes = slices.Clone(excludes)
+	excludes := slices.Clone(args.Excludes)
 	sort.Strings(excludes)
 
-	key := globToKey(pattern, excludes)
+	key := globToKey(args)
 
 	// Prevent whole-tree globs because they are very slow.
 	// Exempt unit tests because there are many existing unit tests that place modules at the root
 	// of the virtual filesystem, which leads to whole-tree globs.
 	if !c.IsUnitTest() {
-		if strings.HasPrefix(pattern, "**") || strings.HasPrefix(pattern, "./**") {
-			return nil, fmt.Errorf("Whole-tree glob not allowed: %s", pattern)
+		if strings.HasPrefix(args.Pattern, "**") || strings.HasPrefix(args.Pattern, "./**") {
+			return nil, fmt.Errorf("Whole-tree glob not allowed: %s", args.Pattern)
 		}
 	}
 
@@ -67,9 +59,7 @@ func (c *Context) glob(pattern string, excludes []string) ([]string, error) {
 			return globsMapEntry{result: cachedGlob}
 		}
 		// Get a globbed file list.
-		// Use pathtools.DontFollowSymlinks to prevent traversing into symlinked directories or matching symlinked files,
-		// ensuring hermeticity and preventing infinite loops or escaping the intended source tree boundaries.
-		g, err := c.fs.Glob(pattern, excludes, pathtools.DontFollowSymlinks)
+		g, err := c.fs.Glob(args)
 		if err != nil {
 			return globsMapEntry{err: err}
 		}
@@ -83,7 +73,7 @@ func (c *Context) glob(pattern string, excludes []string) ([]string, error) {
 	g := entry.result
 	if exists {
 		// Glob has already been done, double check it is identical
-		verifyGlob(key, pattern, excludes, g)
+		verifyGlob(key, args, g)
 	}
 	// Return a copy so that modifications don't affect the cached value.
 	return slices.Clone(g.Matches), nil
@@ -157,7 +147,7 @@ func (c *Context) RestoreGlobsFromCache(finalOutFile string) error {
 
 	c.restoredGlobsFromCache = make(map[globKey]pathtools.GlobResult, len(globs))
 	for _, glob := range globs {
-		c.restoredGlobsFromCache[globToKey(glob.Pattern, glob.Excludes)] = glob
+		c.restoredGlobsFromCache[globToKey(glob.Args)] = glob
 	}
 
 	return nil
@@ -168,6 +158,11 @@ func (c *Context) RestoreGlobsFromCache(finalOutFile string) error {
 type globKey struct {
 	pattern  string
 	excludes string
+	follow   bool
+}
+
+func (k *globKey) String() string {
+	return fmt.Sprintf("globKey{pattern: %q, excludes: %q, follow: %t}", k.pattern, k.excludes, k.follow)
 }
 
 type globsMapEntry struct {
@@ -177,6 +172,10 @@ type globsMapEntry struct {
 
 // globToKey converts a pattern and an excludes list into a globKey struct that is hashable and
 // usable as a key in a map.
-func globToKey(pattern string, excludes []string) globKey {
-	return globKey{pattern, strings.Join(excludes, "|")}
+func globToKey(args pathtools.GlobArgs) globKey {
+	return globKey{
+		pattern:  args.Pattern,
+		excludes: strings.Join(args.Excludes, "|"),
+		follow:   bool(args.Follow),
+	}
 }

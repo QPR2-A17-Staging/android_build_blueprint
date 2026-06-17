@@ -744,7 +744,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 
 	var testDataPaths []string
 	for _, pattern := range testData {
-		paths, err := ctx.GlobWithDeps(filepath.Join(srcDir, pattern), nil)
+		paths, err := ctx.Glob(pathtools.GlobArgs{Pattern: filepath.Join(srcDir, pattern)})
 		if err != nil {
 			panic(err)
 		}
@@ -994,7 +994,7 @@ func prebuiltBuildTools(ctx blueprint.ModuleContext) []string {
 		"prebuilts/build-tools/" + os + "/bin/*",
 		"prebuilts/build-tools/" + os + "/lib64/*",
 	} {
-		paths, err := ctx.GlobWithDeps(pattern, nil)
+		paths, err := ctx.Glob(pathtools.GlobArgs{Pattern: pattern})
 		if err != nil {
 			panic(err)
 		}
@@ -1031,7 +1031,7 @@ func emitGoToolchainPhony(ctx blueprint.SingletonContext) {
 
 	var inputs []string
 	for _, p := range pathsToGlob {
-		files, err := ctx.GlobWithDeps(filepath.Join(goroot, p), nil)
+		files, err := ctx.Glob(pathtools.GlobArgs{Pattern: filepath.Join(goroot, p)})
 		if err != nil {
 			panic(fmt.Errorf("Failed to glob GOROOT %q subpath %q: %s", goroot, p, err))
 		}

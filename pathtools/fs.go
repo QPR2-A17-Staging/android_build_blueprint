@@ -109,7 +109,7 @@ type FileSystem interface {
 	// Exists returns whether the file exists and whether it is a directory.  Follows symlinks.
 	Exists(name string) (bool, bool, error)
 
-	Glob(pattern string, excludes []string, follow ShouldFollowSymlinks) (GlobResult, error)
+	Glob(args GlobArgs) (GlobResult, error)
 	glob(pattern string) (matches []string, err error)
 
 	// IsDir returns true if the path points to a directory, false it it points to a file.  Follows symlinks.
@@ -270,8 +270,8 @@ func (fs *osFs) IsSymlink(name string) (bool, error) {
 	}
 }
 
-func (fs *osFs) Glob(pattern string, excludes []string, follow ShouldFollowSymlinks) (GlobResult, error) {
-	return glob(fs, pattern, excludes, follow)
+func (fs *osFs) Glob(args GlobArgs) (GlobResult, error) {
+	return glob(fs, args)
 }
 
 func (fs *osFs) glob(pattern string) ([]string, error) {
@@ -531,8 +531,8 @@ func (m *mockFs) IsSymlink(name string) (bool, error) {
 	return false, os.ErrNotExist
 }
 
-func (m *mockFs) Glob(pattern string, excludes []string, follow ShouldFollowSymlinks) (GlobResult, error) {
-	return glob(m, pattern, excludes, follow)
+func (m *mockFs) Glob(args GlobArgs) (GlobResult, error) {
+	return glob(m, args)
 }
 
 func unescapeGlob(s string) string {

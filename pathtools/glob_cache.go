@@ -33,7 +33,7 @@ import (
 // globFileMagic is the header used at the top of the glob cache file.  Any change to the
 // on-disk format of the cache should be accompanied by a change to the magic string to
 // avoid exposing the decoder to an unexpected format.
-const globFileMagic = "Soong glob file version 1\n"
+const globFileMagic = "Soong glob file version 2\n"
 
 // globFileEncoder writes a list of globs to a cache file.  It's helpers are conceptually
 // similar to the ones in the gobtools package, and the encoder is similar to the
@@ -57,6 +57,14 @@ func (e *globFileEncoder) writeVarint(v int) error {
 	n := binary.PutVarint(buf[:], int64(v))
 	_, err := e.w.Write(buf[:n])
 	return err
+}
+
+func (e *globFileEncoder) writeBool(b bool) error {
+	x := 0
+	if b {
+		x = 1
+	}
+	return e.writeVarint(x)
 }
 
 func (e *globFileEncoder) writeString(s string) error {
@@ -88,11 +96,15 @@ func (e *globFileEncoder) encode(globs []GlobResult) error {
 		return err
 	}
 	for _, glob := range globs {
-		err := e.writeString(glob.Pattern)
+		err := e.writeString(glob.Args.Pattern)
 		if err != nil {
 			return err
 		}
-		err = e.writeStringList(glob.Excludes)
+		err = e.writeStringList(glob.Args.Excludes)
+		if err != nil {
+			return err
+		}
+		err = e.writeBool(glob.Args.Follow == FollowSymlinks)
 		if err != nil {
 			return err
 		}
@@ -140,6 +152,11 @@ func (d *globFileDecoder) readVarint() (int, error) {
 	return int(n), err
 }
 
+func (d *globFileDecoder) readBool() (bool, error) {
+	x, err := d.readVarint()
+	return x == 1, err
+}
+
 func (d *globFileDecoder) readString() (string, error) {
 	n, err := d.readVarint()
 	if err != nil {
@@ -181,14 +198,19 @@ func (d *globFileDecoder) decode() (GlobResult, error) {
 	var glob GlobResult
 	var err error
 	d.n -= 1
-	glob.Pattern, err = d.readString()
+	glob.Args.Pattern, err = d.readString()
 	if err != nil {
 		return GlobResult{}, err
 	}
-	glob.Excludes, err = d.readStringList()
+	glob.Args.Excludes, err = d.readStringList()
 	if err != nil {
 		return GlobResult{}, err
 	}
+	follow, err := d.readBool()
+	if err != nil {
+		return GlobResult{}, err
+	}
+	glob.Args.Follow = ShouldFollowSymlinks(follow)
 	glob.Matches, err = d.readStringList()
 	if err != nil {
 		return GlobResult{}, err
@@ -265,18 +287,16 @@ func checkIfGlobChanged(fs FileSystem, cachedGlob GlobResult, globsTimeMicros in
 	}
 
 	// Then rerun the glob and check if we got the same result as before.
-	// We use DontFollowSymlinks to match the behavior used when generating the cached glob results,
-	// ensuring consistent evaluation without following symlinks.
-	result, err := glob(fs, cachedGlob.Pattern, cachedGlob.Excludes, DontFollowSymlinks)
+	result, err := glob(fs, cachedGlob.Args)
 	if err != nil {
 		return true, err
 	} else {
 		if !slices.Equal(result.Matches, cachedGlob.Matches) {
-			changedGlobName := result.Pattern
-			if len(result.Excludes) > 2 {
-				changedGlobName += fmt.Sprintf(" (excluding %d other patterns)", len(result.Excludes))
-			} else if len(result.Excludes) > 0 {
-				changedGlobName += " (excluding " + strings.Join(result.Excludes, " and ") + ")"
+			changedGlobName := result.Args.Pattern
+			if len(result.Args.Excludes) > 2 {
+				changedGlobName += fmt.Sprintf(" (excluding %d other patterns)", len(result.Args.Excludes))
+			} else if len(result.Args.Excludes) > 0 {
+				changedGlobName += " (excluding " + strings.Join(result.Args.Excludes, " and ") + ")"
 			}
 			return true, fmt.Errorf("One culprit glob (may be more): %s", changedGlobName)
 		}

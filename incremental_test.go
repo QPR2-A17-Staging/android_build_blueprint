@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/blueprint/bpmodify"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -230,14 +231,12 @@ func calculateGlobCache() []globResultCache {
 
 	return []globResultCache{
 		{
-			Pattern:  "*.cc",
-			Excludes: []string{"file1.cc", "file1.cpp"},
-			Result:   globHash1,
+			Args:   pathtools.GlobArgs{Pattern: "*.cc", Excludes: []string{"file1.cc", "file1.cpp"}},
+			Result: globHash1,
 		},
 		{
-			Pattern:  "*.cpp",
-			Excludes: []string{"file1.cc", "file1.cpp"},
-			Result:   globHash2,
+			Args:   pathtools.GlobArgs{Pattern: "*.cpp", Excludes: []string{"file1.cc", "file1.cpp"}},
+			Result: globHash2,
 		},
 	}
 }

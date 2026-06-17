@@ -806,7 +806,7 @@ func TestGlobFollowDanglingSymlinks(t *testing.T) {
 
 func testGlob(t *testing.T, fs FileSystem, testCase globTestCase, follow ShouldFollowSymlinks) {
 	t.Helper()
-	result, err := fs.Glob(testCase.pattern, testCase.excludes, follow)
+	result, err := fs.Glob(GlobArgs{Pattern: testCase.pattern, Excludes: testCase.excludes, Follow: follow})
 	if err != testCase.err {
 		if err == nil {
 			t.Fatalf("missing error: %s", testCase.err)
@@ -987,7 +987,7 @@ func TestMatch(t *testing.T) {
 
 			mock := MockFs(mockFiles)
 
-			result, err := mock.Glob(test.pattern, nil, DontFollowSymlinks)
+			result, err := mock.Glob(GlobArgs{Pattern: test.pattern})
 			t.Log(test.name, test.pattern, result.Matches)
 			if err != nil {
 				t.Fatal(err)

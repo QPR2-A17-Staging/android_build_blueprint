@@ -25,6 +25,7 @@ import (
 	"text/scanner"
 
 	"github.com/google/blueprint/parser"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -268,13 +269,13 @@ type EarlyModuleContext interface {
 	// has prevented the module from creating necessary data it can return early when Failed returns true.
 	Failed() bool
 
-	// GlobWithDeps returns a list of files and directories that match the
-	// specified pattern but do not match any of the patterns in excludes.
+	// Glob returns a list of files and directories that match the
+	// specified pattern, and are also subject to the other things in GlobArgs.
 	// Any directories will have a '/' suffix.  It also adds efficient
 	// dependencies to rerun the primary builder whenever a file matching
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
-	GlobWithDeps(pattern string, excludes []string) ([]string, error)
+	Glob(pathtools.GlobArgs) ([]string, error)
 
 	// AddNinjaFileDeps adds dependencies on the specified files to the rule that creates the ninja manifest.  The
 	// primary builder will be rerun whenever the specified files are modified.
@@ -573,18 +574,16 @@ func (d *baseModuleContext) Failed() bool {
 	return len(d.errs) > 0
 }
 
-func (d *baseModuleContext) GlobWithDeps(pattern string,
-	excludes []string) ([]string, error) {
-	result, err := d.context.glob(pattern, excludes)
+func (d *baseModuleContext) Glob(args pathtools.GlobArgs) ([]string, error) {
+	result, err := d.context.glob(args)
 	if err == nil && d.context.incrementalEnabled {
 		hash, err := proptools.CalculateHash(stringList(result))
 		if err != nil {
 			panic(newPanicErrorf(err, "failed to calculate hash for glob result: %s", d.ModuleName()))
 		}
 		cacheResult := globResultCache{
-			Pattern:  pattern,
-			Excludes: excludes,
-			Result:   hash,
+			Args:   args,
+			Result: hash,
 		}
 		d.module.globCacheLock.Lock()
 		if !slices.ContainsFunc(d.module.globCache, func(entry globResultCache) bool { return entry.equal(cacheResult) }) {

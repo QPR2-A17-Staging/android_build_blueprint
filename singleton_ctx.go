@@ -17,6 +17,7 @@ package blueprint
 import (
 	"fmt"
 
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
 
@@ -181,13 +182,13 @@ type SingletonContext interface {
 	// primary builder will be rerun whenever the specified files are modified.
 	AddNinjaFileDeps(deps ...string)
 
-	// GlobWithDeps returns a list of files and directories that match the
+	// Glob returns a list of files and directories that match the
 	// specified pattern but do not match any of the patterns in excludes.
 	// Any directories will have a '/' suffix. It also adds efficient
 	// dependencies to rerun the primary builder whenever a file matching
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
-	GlobWithDeps(pattern string, excludes []string) ([]string, error)
+	Glob(args pathtools.GlobArgs) ([]string, error)
 
 	// ModuleVariantsFromName returns the list of module variants named `name` in the same namespace as `referer`.
 	// Allows generating build actions for `referer` based on the metadata for `name` deferred until the singleton context.
@@ -512,8 +513,8 @@ func (s *singletonContext) AddNinjaFileDeps(deps ...string) {
 	s.ninjaFileDeps = append(s.ninjaFileDeps, deps...)
 }
 
-func (s *singletonContext) GlobWithDeps(pattern string, excludes []string) ([]string, error) {
-	result, err := s.context.glob(pattern, excludes)
+func (s *singletonContext) Glob(args pathtools.GlobArgs) ([]string, error) {
+	result, err := s.context.glob(args)
 	if err == nil && s.context.incrementalEnabled && s.singleton.incrementalSupported {
 		hash, err := proptools.CalculateHash(stringList(result))
 		if err != nil {
@@ -521,9 +522,8 @@ func (s *singletonContext) GlobWithDeps(pattern string, excludes []string) ([]st
 		}
 		s.singleton.globCacheLock.Lock()
 		s.singleton.globCache = append(s.singleton.globCache, globResultCache{
-			Pattern:  pattern,
-			Excludes: excludes,
-			Result:   hash,
+			Args:   args,
+			Result: hash,
 		})
 		s.singleton.globCacheLock.Unlock()
 	}
