@@ -764,6 +764,7 @@ type commonIncrementalInfo struct {
 	hasUnrestoredProvider []atomic.Bool
 	providerRestoreLock   sync.Mutex
 	buildActionCacheKey   *DataCacheKey
+	globCacheLock         sync.Mutex
 	globCache             []globResultCache
 	providerInfo
 }
@@ -2748,7 +2749,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	return foundDep, newVariant, nil
 }
 func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
-	tag DependencyTag, depName string, far bool) (*moduleInfo, []error) {
+	tag DependencyTag, depName string, far bool, predicate AddDependencyPredicate) (*moduleInfo, []error) {
 	if _, ok := tag.(BaseDependencyTag); ok {
 		panic("BaseDependencyTag is not allowed to be used directly!")
 	}
@@ -2786,6 +2787,8 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 	if foundDep.createdOnDemand {
 		// `runMutator` will create the dependency edges, deduping on demand variants if necessary.
 		// Also, defer the beforeInModuleList check to the end of runMutator.
+		// Also, skip `predicate` check on this variant, since it has not been ramp'd up to the
+		// current mutator. module_context.go will apply the `predicate`.
 		return foundDep, nil
 	}
 	// AddVariationDependency allows adding a dependency on itself, but only if
@@ -2796,6 +2799,10 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 			Err: fmt.Errorf("%q depends on later version of itself", depName),
 			Pos: module.pos,
 		}}
+	}
+
+	if predicate != nil && !predicate(module.logicModule, foundDep.logicModule) {
+		return nil, nil
 	}
 
 	// The mutator will pause until the newly added dependency has finished running the current mutator,
