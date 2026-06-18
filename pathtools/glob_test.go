@@ -25,97 +25,144 @@ import (
 var pwd, _ = os.Getwd()
 
 type globTestCase struct {
-	pattern  string
-	matches  []string
-	excludes []string
-	deps     []string
-	err      error
+	args    GlobArgs
+	matches []string
+	deps    []string
+	err     error
 }
 
 var globTestCases = []globTestCase{
 	// Current directory tests
 	{
-		pattern: "*",
+		args: GlobArgs{
+			Pattern: "*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/", "b/", "c/", "d.ext", "e.ext"},
 		deps:    []string{"."},
 	},
 	{
-		pattern: "*.ext",
+		args: GlobArgs{
+			Pattern: "*.ext",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"d.ext", "e.ext"},
 		deps:    []string{"."},
 	},
 	{
-		pattern: "*/a",
+		args: GlobArgs{
+			Pattern: "*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/", "b/a"},
 		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern: "*/*/a",
+		args: GlobArgs{
+			Pattern: "*/*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/a"},
 		deps:    []string{".", "a", "b", "c", "a/a", "a/b", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "*/a/a",
+		args: GlobArgs{
+			Pattern: "*/a/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/a"},
 		deps:    []string{".", "a", "b", "c", "a/a"},
 	},
 	{
-		pattern: "c/*/?",
+		args: GlobArgs{
+			Pattern: "c/*/?",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/h/h"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "c/*/[gh]*",
+		args: GlobArgs{
+			Pattern: "c/*/[gh]*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/g/g.ext", "c/h/h"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "c/*/[fgh]*",
+		args: GlobArgs{
+			Pattern: "c/*/[fgh]*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/f/f.ext", "c/g/g.ext", "c/h/h"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "c/*/[f-h]*",
+		args: GlobArgs{
+			Pattern: "c/*/[f-h]*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/f/f.ext", "c/g/g.ext", "c/h/h"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	// ./ directory tests
 	{
-		pattern: "./*",
+		args: GlobArgs{
+			Pattern: "./*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/", "b/", "c/", "d.ext", "e.ext"},
 		deps:    []string{"."},
 	},
 	{
-		pattern: "./*.ext",
+		args: GlobArgs{
+			Pattern: "./*.ext",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"d.ext", "e.ext"},
 		deps:    []string{"."},
 	},
 	{
-		pattern: "./*/a",
+		args: GlobArgs{
+			Pattern: "./*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/", "b/a"},
 		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern: "./[ac]/a",
+		args: GlobArgs{
+			Pattern: "./[ac]/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/"},
 		deps:    []string{".", "a", "c"},
 	},
 
 	// subdirectory tests
 	{
-		pattern: "c/*/*.ext",
+		args: GlobArgs{
+			Pattern: "c/*/*.ext",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/f/f.ext", "c/g/g.ext"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "a/*/a",
+		args: GlobArgs{
+			Pattern: "a/*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/a"},
 		deps:    []string{"a", "a/a", "a/b"},
 	},
 
 	// absolute tests
 	{
-		pattern: filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
+		args: GlobArgs{
+			Pattern: filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{
 			filepath.Join(pwd, "testdata/glob/c/f/f.ext"),
 			filepath.Join(pwd, "testdata/glob/c/g/g.ext"),
@@ -130,48 +177,72 @@ var globTestCases = []globTestCase{
 
 	// no-wild tests
 	{
-		pattern: "a",
+		args: GlobArgs{
+			Pattern: "a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/"},
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/a",
+		args: GlobArgs{
+			Pattern: "a/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/"},
 		deps:    []string{"a/a"},
 	},
 
 	// clean tests
 	{
-		pattern: "./c/*/*.ext",
+		args: GlobArgs{
+			Pattern: "./c/*/*.ext",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/f/f.ext", "c/g/g.ext"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "c/../c/*/*.ext",
+		args: GlobArgs{
+			Pattern: "c/../c/*/*.ext",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"c/f/f.ext", "c/g/g.ext"},
 		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 
 	// recursive tests
 	{
-		pattern: "**/a",
+		args: GlobArgs{
+			Pattern: "**/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/", "a/a/", "a/a/a", "b/a"},
 		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern: "a/**/a",
+		args: GlobArgs{
+			Pattern: "a/**/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/", "a/a/a"},
 		deps:    []string{"a", "a/a", "a/b"},
 	},
 	{
-		pattern: "a/**/*",
+		args: GlobArgs{
+			Pattern: "a/**/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/a/", "a/b/", "a/a/a", "a/b/b"},
 		deps:    []string{"a", "a/a", "a/b"},
 	},
 
 	// absolute recursive tests
 	{
-		pattern: filepath.Join(pwd, "testdata/glob/**/*.ext"),
+		args: GlobArgs{
+			Pattern: filepath.Join(pwd, "testdata/glob/**/*.ext"),
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{
 			filepath.Join(pwd, "testdata/glob/d.ext"),
 			filepath.Join(pwd, "testdata/glob/e.ext"),
@@ -193,74 +264,116 @@ var globTestCases = []globTestCase{
 
 	// recursive error tests
 	{
-		pattern: "**/**/*",
-		err:     GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern: "**/**/*",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern: "a/**/**/*",
-		err:     GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern: "a/**/**/*",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern: "**/a/**/*",
-		err:     GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern: "**/a/**/*",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern: "**/**/a/*",
-		err:     GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern: "**/**/a/*",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern: "a/**",
-		err:     GlobLastRecursiveErr,
+		args: GlobArgs{
+			Pattern: "a/**",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobLastRecursiveErr,
 	},
 	{
-		pattern: "**/**",
-		err:     GlobLastRecursiveErr,
+		args: GlobArgs{
+			Pattern: "**/**",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobLastRecursiveErr,
 	},
 	{
-		pattern: "a**/",
-		err:     GlobInvalidRecursiveErr,
+		args: GlobArgs{
+			Pattern: "a**/",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobInvalidRecursiveErr,
 	},
 	{
-		pattern: "**a/",
-		err:     GlobInvalidRecursiveErr,
+		args: GlobArgs{
+			Pattern: "**a/",
+			Follow:  FollowSymlinks,
+		},
+		err: GlobInvalidRecursiveErr,
 	},
 
 	// exclude tests
 	{
-		pattern:  "*.ext",
-		excludes: []string{"d.ext"},
-		matches:  []string{"e.ext"},
-		deps:     []string{"."},
+		args: GlobArgs{
+			Pattern:  "*.ext",
+			Excludes: []string{"d.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"e.ext"},
+		deps:    []string{"."},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"a/b"},
-		matches:  []string{"a/a/", "b/a", "c/c", "c/f/", "c/g/", "c/h/"},
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"a/b"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/a/", "b/a", "c/c", "c/f/", "c/g/", "c/h/"},
+		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"a/b", "c/c"},
-		matches:  []string{"a/a/", "b/a", "c/f/", "c/g/", "c/h/"},
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"a/b", "c/c"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/a/", "b/a", "c/f/", "c/g/", "c/h/"},
+		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"c/*", "*/a"},
-		matches:  []string{"a/b/"},
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"c/*", "*/a"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/b/"},
+		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"*/*"},
-		matches:  nil,
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"*/*"},
+			Follow:   FollowSymlinks,
+		},
+		matches: nil,
+		deps:    []string{".", "a", "b", "c"},
 	},
 
 	// absolute exclude tests
 	{
-		pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
-		excludes: []string{filepath.Join(pwd, "testdata/glob/c/*/f.ext")},
+		args: GlobArgs{
+			Pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
+			Excludes: []string{filepath.Join(pwd, "testdata/glob/c/*/f.ext")},
+			Follow:   FollowSymlinks,
+		},
 		matches: []string{
 			filepath.Join(pwd, "testdata/glob/c/g/g.ext"),
 		},
@@ -272,8 +385,11 @@ var globTestCases = []globTestCase{
 		},
 	},
 	{
-		pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
-		excludes: []string{filepath.Join(pwd, "testdata/glob/c/f/*.ext")},
+		args: GlobArgs{
+			Pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
+			Excludes: []string{filepath.Join(pwd, "testdata/glob/c/f/*.ext")},
+			Follow:   FollowSymlinks,
+		},
 		matches: []string{
 			filepath.Join(pwd, "testdata/glob/c/g/g.ext"),
 		},
@@ -287,52 +403,76 @@ var globTestCases = []globTestCase{
 
 	// recursive exclude tests
 	{
-		pattern:  "*.ext",
-		excludes: []string{"**/*.ext"},
-		matches:  nil,
-		deps:     []string{"."},
+		args: GlobArgs{
+			Pattern:  "*.ext",
+			Excludes: []string{"**/*.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: nil,
+		deps:    []string{"."},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"**/b"},
-		matches:  []string{"a/a/", "b/a", "c/c", "c/f/", "c/g/", "c/h/"},
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"**/b"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/a/", "b/a", "c/c", "c/f/", "c/g/", "c/h/"},
+		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern:  "*/*",
-		excludes: []string{"a/**/*"},
-		matches:  []string{"b/a", "c/c", "c/f/", "c/g/", "c/h/"},
-		deps:     []string{".", "a", "b", "c"},
+		args: GlobArgs{
+			Pattern:  "*/*",
+			Excludes: []string{"a/**/*"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"b/a", "c/c", "c/f/", "c/g/", "c/h/"},
+		deps:    []string{".", "a", "b", "c"},
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"**/*"},
-		matches:  nil,
-		deps:     []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"**/*"},
+			Follow:   FollowSymlinks,
+		},
+		matches: nil,
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern:  "*/*/*",
-		excludes: []string{"a/**/a"},
-		matches:  []string{"a/b/b", "c/f/f.ext", "c/g/g.ext", "c/h/h"},
-		deps:     []string{".", "a", "b", "c", "a/a", "a/b", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "*/*/*",
+			Excludes: []string{"a/**/a"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/b/b", "c/f/f.ext", "c/g/g.ext", "c/h/h"},
+		deps:    []string{".", "a", "b", "c", "a/a", "a/b", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern:  "*/*/*",
-		excludes: []string{"**/a"},
-		matches:  []string{"a/b/b", "c/f/f.ext", "c/g/g.ext", "c/h/h"},
-		deps:     []string{".", "a", "b", "c", "a/a", "a/b", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "*/*/*",
+			Excludes: []string{"**/a"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"a/b/b", "c/f/f.ext", "c/g/g.ext", "c/h/h"},
+		deps:    []string{".", "a", "b", "c", "a/a", "a/b", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern:  "c/*/*.ext",
-		excludes: []string{"c/**/f.ext"},
-		matches:  []string{"c/g/g.ext"},
-		deps:     []string{"c", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "c/*/*.ext",
+			Excludes: []string{"c/**/f.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 
 	// absoulte recursive exclude tests
 	{
-		pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
-		excludes: []string{filepath.Join(pwd, "testdata/glob/**/f.ext")},
+		args: GlobArgs{
+			Pattern:  filepath.Join(pwd, "testdata/glob/c/*/*.ext"),
+			Excludes: []string{filepath.Join(pwd, "testdata/glob/**/f.ext")},
+			Follow:   FollowSymlinks,
+		},
 		matches: []string{
 			filepath.Join(pwd, "testdata/glob/c/g/g.ext"),
 		},
@@ -346,126 +486,195 @@ var globTestCases = []globTestCase{
 
 	// clean exclude tests
 	{
-		pattern:  "./c/*/*.ext",
-		excludes: []string{"./c/*/f.ext"},
-		matches:  []string{"c/g/g.ext"},
-		deps:     []string{"c", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "./c/*/*.ext",
+			Excludes: []string{"./c/*/f.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern:  "c/*/*.ext",
-		excludes: []string{"./c/*/f.ext"},
-		matches:  []string{"c/g/g.ext"},
-		deps:     []string{"c", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "c/*/*.ext",
+			Excludes: []string{"./c/*/f.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 	{
-		pattern:  "./c/*/*.ext",
-		excludes: []string{"c/*/f.ext"},
-		matches:  []string{"c/g/g.ext"},
-		deps:     []string{"c", "c/f", "c/g", "c/h"},
+		args: GlobArgs{
+			Pattern:  "./c/*/*.ext",
+			Excludes: []string{"c/*/f.ext"},
+			Follow:   FollowSymlinks,
+		},
+		matches: []string{"c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
 	},
 
 	// non-existant non-wild path tests
 	{
-		pattern: "d/*",
+		args: GlobArgs{
+			Pattern: "d/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"."},
 	},
 	{
-		pattern: "d",
+		args: GlobArgs{
+			Pattern: "d",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"."},
 	},
 	{
-		pattern: "a/d/*",
+		args: GlobArgs{
+			Pattern: "a/d/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/d",
+		args: GlobArgs{
+			Pattern: "a/d",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/a/d/*",
+		args: GlobArgs{
+			Pattern: "a/a/d/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a/a"},
 	},
 	{
-		pattern: "a/a/d",
+		args: GlobArgs{
+			Pattern: "a/a/d",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a/a"},
 	},
 	{
-		pattern: "a/d/a/*",
+		args: GlobArgs{
+			Pattern: "a/d/a/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/d/a",
+		args: GlobArgs{
+			Pattern: "a/d/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/d/a/*/a",
+		args: GlobArgs{
+			Pattern: "a/d/a/*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 	{
-		pattern: "a/d/a/**/a",
+		args: GlobArgs{
+			Pattern: "a/d/a/**/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: nil,
 		deps:    []string{"a"},
 	},
 
 	// recursive exclude error tests
 	{
-		pattern:  "**/*",
-		excludes: []string{"**/**/*"},
-		err:      GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"**/**/*"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"a/**/**/*"},
-		err:      GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"a/**/**/*"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"**/a/**/*"},
-		err:      GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"**/a/**/*"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"**/**/a/*"},
-		err:      GlobMultipleRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"**/**/a/*"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobMultipleRecursiveErr,
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"a/**"},
-		err:      GlobLastRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"a/**"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobLastRecursiveErr,
 	},
 	{
-		pattern:  "**/*",
-		excludes: []string{"**/**"},
-		err:      GlobLastRecursiveErr,
+		args: GlobArgs{
+			Pattern:  "**/*",
+			Excludes: []string{"**/**"},
+			Follow:   FollowSymlinks,
+		},
+		err: GlobLastRecursiveErr,
 	},
 
 	// If names are excluded by default, but referenced explicitly, they should return results
 	{
-		pattern: ".test/*",
+		args: GlobArgs{
+			Pattern: ".test/*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{".test/a"},
 		deps:    []string{".test"},
 	},
 	{
-		pattern: ".t*/a",
+		args: GlobArgs{
+			Pattern: ".t*/a",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{".test/a"},
 		deps:    []string{".", ".test"},
 	},
 	{
-		pattern: ".*/.*",
+		args: GlobArgs{
+			Pattern: ".*/.*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{".test/.ing"},
 		deps:    []string{".", ".test"},
 	},
 	{
-		pattern: ".t*",
+		args: GlobArgs{
+			Pattern: ".t*",
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{".test/", ".testing"},
 		deps:    []string{"."},
 	},
@@ -497,8 +706,8 @@ func TestMockGlob(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 }
@@ -507,30 +716,42 @@ func TestGlob(t *testing.T) {
 	os.Chdir("testdata/glob")
 	defer os.Chdir("../..")
 	for _, testCase := range globTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 }
 
 var globEscapeTestCases = []globTestCase{
 	{
-		pattern: `**/*`,
+		args: GlobArgs{
+			Pattern: `**/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{`*`, `**/`, `?`, `a/`, `b`, `**/*`, `**/a`, `**/b/`, `**/b/b`, `a/a`},
 		deps:    []string{`.`, `**`, `**/b`, `a`},
 	},
 	{
-		pattern: `**/\*`,
+		args: GlobArgs{
+			Pattern: `**/\*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{`*`, `**/*`},
 		deps:    []string{`.`, `**`, `**/b`, `a`},
 	},
 	{
-		pattern: `\*\*/*`,
+		args: GlobArgs{
+			Pattern: `\*\*/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{`**/*`, `**/a`, `**/b/`},
 		deps:    []string{`.`, `**`},
 	},
 	{
-		pattern: `\*\*/**/*`,
+		args: GlobArgs{
+			Pattern: `\*\*/**/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{`**/*`, `**/a`, `**/b/`, `**/b/b`},
 		deps:    []string{`.`, `**`, `**/b`},
 	},
@@ -556,8 +777,8 @@ func TestMockGlobEscapes(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globEscapeTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 
@@ -567,8 +788,8 @@ func TestGlobEscapes(t *testing.T) {
 	os.Chdir("testdata/escapes")
 	defer os.Chdir("../..")
 	for _, testCase := range globEscapeTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 
@@ -576,12 +797,18 @@ func TestGlobEscapes(t *testing.T) {
 
 var globSymlinkTestCases = []globTestCase{
 	{
-		pattern: `**/*`,
+		args: GlobArgs{
+			Pattern: `**/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/", "b/", "c/", "d/", "e", "a/a/", "a/a/a", "b/a/", "b/a/a", "c/a", "d/a"},
 		deps:    []string{".", "a", "a/a", "b", "b/a", "c", "d"},
 	},
 	{
-		pattern: `b/**/*`,
+		args: GlobArgs{
+			Pattern: `b/**/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"b/a/", "b/a/a"},
 		deps:    []string{"b", "b/a"},
 	},
@@ -605,8 +832,8 @@ func TestMockGlobSymlinks(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 }
@@ -616,20 +843,26 @@ func TestGlobSymlinks(t *testing.T) {
 	defer os.Chdir("../..")
 
 	for _, testCase := range globSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 }
 
 var globDontFollowSymlinkTestCases = []globTestCase{
 	{
-		pattern: `**/*`,
+		args: GlobArgs{
+			Pattern: `**/*`,
+			Follow:  DontFollowSymlinks,
+		},
 		matches: []string{"a/", "b", "c", "d", "e", "a/a/", "a/a/a"},
 		deps:    []string{".", "a", "a/a"},
 	},
 	{
-		pattern: `b/**/*`,
+		args: GlobArgs{
+			Pattern: `b/**/*`,
+			Follow:  DontFollowSymlinks,
+		},
 		matches: []string{"b/a/", "b/a/a"},
 		deps:    []string{"b", "b/a"},
 	},
@@ -653,8 +886,8 @@ func TestMockGlobDontFollowSymlinks(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globDontFollowSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, DontFollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 }
@@ -664,20 +897,26 @@ func TestGlobDontFollowSymlinks(t *testing.T) {
 	defer os.Chdir("../..")
 
 	for _, testCase := range globDontFollowSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, DontFollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 }
 
 var globDontFollowDanglingSymlinkTestCases = []globTestCase{
 	{
-		pattern: `**/*`,
+		args: GlobArgs{
+			Pattern: `**/*`,
+			Follow:  DontFollowSymlinks,
+		},
 		matches: []string{"a/", "b", "c", "d", "dangling", "e", "f", "a/a/", "a/a/a", "a/a/f"},
 		deps:    []string{".", "a", "a/a"},
 	},
 	{
-		pattern: `dangling`,
+		args: GlobArgs{
+			Pattern: `dangling`,
+			Follow:  DontFollowSymlinks,
+		},
 		matches: []string{"dangling"},
 		deps:    []string{"dangling"},
 	},
@@ -704,8 +943,8 @@ func TestMockGlobDontFollowDanglingSymlinks(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globDontFollowDanglingSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, DontFollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 }
@@ -746,20 +985,26 @@ func TestGlobDontFollowDanglingSymlinks(t *testing.T) {
 	defer os.Chdir(pwd)
 
 	for _, testCase := range globDontFollowDanglingSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, DontFollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 }
 
 var globFollowDanglingSymlinkTestCases = []globTestCase{
 	{
-		pattern: `**/*`,
+		args: GlobArgs{
+			Pattern: `**/*`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"a/", "b/", "c/", "d/", "dangling", "e", "f", "a/a/", "a/a/a", "a/a/f", "b/a/", "b/a/a", "b/a/f", "c/a", "c/f", "d/a", "d/f"},
 		deps:    []string{".", "a", "a/a", "b", "b/a", "c", "d"},
 	},
 	{
-		pattern: `dangling`,
+		args: GlobArgs{
+			Pattern: `dangling`,
+			Follow:  FollowSymlinks,
+		},
 		matches: []string{"dangling"},
 		deps:    []string{"dangling"},
 	},
@@ -786,27 +1031,15 @@ func TestMockGlobFollowDanglingSymlinks(t *testing.T) {
 	mock := MockFs(mockFiles)
 
 	for _, testCase := range globFollowDanglingSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, mock, testCase, FollowSymlinks)
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
 		})
 	}
 }
 
-func TestGlobFollowDanglingSymlinks(t *testing.T) {
-	tmp := setupDanglingTempDir(t)
-	os.Chdir(filepath.Join(tmp, "testdata", "dangling"))
-	defer os.Chdir(pwd)
-
-	for _, testCase := range globFollowDanglingSymlinkTestCases {
-		t.Run(testCase.pattern, func(t *testing.T) {
-			testGlob(t, OsFs, testCase, FollowSymlinks)
-		})
-	}
-}
-
-func testGlob(t *testing.T, fs FileSystem, testCase globTestCase, follow ShouldFollowSymlinks) {
+func testGlob(t *testing.T, fs FileSystem, testCase globTestCase) {
 	t.Helper()
-	result, err := fs.Glob(GlobArgs{Pattern: testCase.pattern, Excludes: testCase.excludes, Follow: follow})
+	result, err := fs.Glob(testCase.args)
 	if err != testCase.err {
 		if err == nil {
 			t.Fatalf("missing error: %s", testCase.err)
@@ -818,18 +1051,18 @@ func testGlob(t *testing.T, fs FileSystem, testCase globTestCase, follow ShouldF
 
 	if !reflect.DeepEqual(result.Matches, testCase.matches) {
 		t.Errorf("incorrect matches list:")
-		t.Errorf(" pattern: %q", testCase.pattern)
-		if testCase.excludes != nil {
-			t.Errorf("excludes: %q", testCase.excludes)
+		t.Errorf(" pattern: %q", testCase.args.Pattern)
+		if testCase.args.Excludes != nil {
+			t.Errorf("excludes: %q", testCase.args.Excludes)
 		}
 		t.Errorf("     got: %#v", result.Matches)
 		t.Errorf("expected: %#v", testCase.matches)
 	}
 	if !reflect.DeepEqual(result.Deps, testCase.deps) {
 		t.Errorf("incorrect deps list:")
-		t.Errorf(" pattern: %q", testCase.pattern)
-		if testCase.excludes != nil {
-			t.Errorf("excludes: %q", testCase.excludes)
+		t.Errorf(" pattern: %q", testCase.args.Pattern)
+		if testCase.args.Excludes != nil {
+			t.Errorf("excludes: %q", testCase.args.Excludes)
 		}
 		t.Errorf("     got: %#v", result.Deps)
 		t.Errorf("expected: %#v", testCase.deps)
@@ -1003,6 +1236,126 @@ func TestMatch(t *testing.T) {
 			if match != test.match {
 				t.Errorf("want: %v, got %v", test.match, match)
 			}
+		})
+	}
+}
+
+var filterDanglingSymlinkTestCases = []globTestCase{
+	{
+		args: GlobArgs{
+			Pattern:                `**/*`,
+			Follow:                 DontFollowSymlinks,
+			FilterDanglingSymlinks: true,
+		},
+		matches: []string{"a/", "b", "c", "d", "e", "f", "a/a/", "a/a/a", "a/a/f"},
+		deps:    []string{".", "a", "a/a"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:                `dangling`,
+			Follow:                 DontFollowSymlinks,
+			FilterDanglingSymlinks: true,
+		},
+		matches: nil,
+		deps:    []string{"dangling"},
+	},
+}
+
+func TestFilterDanglingSymlink(t *testing.T) {
+	files := []string{
+		"a/a/a",
+		"a/a/f -> ../../f",
+		"b -> a",
+		"c -> a/a",
+		"d -> c",
+		"e -> a/a/a",
+		"f",
+		"dangling -> missing",
+	}
+
+	mockFiles := make(map[string][]byte)
+
+	for _, f := range files {
+		mockFiles[f] = nil
+	}
+
+	mock := MockFs(mockFiles)
+
+	for _, testCase := range filterDanglingSymlinkTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
+		})
+	}
+}
+
+func TestGlobDontFollowFilterDanglingSymlinks(t *testing.T) {
+	tmp := setupDanglingTempDir(t)
+	os.Chdir(filepath.Join(tmp, "testdata", "dangling"))
+	defer os.Chdir(pwd)
+
+	for _, testCase := range filterDanglingSymlinkTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
+		})
+	}
+}
+
+var globFollowDanglingSymlinkFilteredTestCases = []globTestCase{
+	{
+		args: GlobArgs{
+			Pattern:                `**/*`,
+			Follow:                 FollowSymlinks,
+			FilterDanglingSymlinks: true,
+		},
+		matches: []string{"a/", "b/", "c/", "d/", "e", "f", "a/a/", "a/a/a", "a/a/f", "b/a/", "b/a/a", "b/a/f", "c/a", "c/f", "d/a", "d/f"},
+		deps:    []string{".", "a", "a/a", "b", "b/a", "c", "d"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:                `dangling`,
+			Follow:                 FollowSymlinks,
+			FilterDanglingSymlinks: true,
+		},
+		matches: nil,
+		deps:    []string{"dangling"},
+	},
+}
+
+func TestMockGlobFollowFilterDanglingSymlinks(t *testing.T) {
+	files := []string{
+		"a/a/a",
+		"a/a/f -> ../../f",
+		"b -> a",
+		"c -> a/a",
+		"d -> c",
+		"e -> a/a/a",
+		"f",
+		"dangling -> missing",
+	}
+
+	mockFiles := make(map[string][]byte)
+
+	for _, f := range files {
+		mockFiles[f] = nil
+	}
+
+	mock := MockFs(mockFiles)
+
+	for _, testCase := range globFollowDanglingSymlinkFilteredTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
+		})
+	}
+}
+
+func TestGlobFollowFilterDanglingSymlinks(t *testing.T) {
+	tmp := setupDanglingTempDir(t)
+	os.Chdir(filepath.Join(tmp, "testdata", "dangling"))
+	defer os.Chdir(pwd)
+
+	for _, testCase := range globFollowDanglingSymlinkFilteredTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
 		})
 	}
 }

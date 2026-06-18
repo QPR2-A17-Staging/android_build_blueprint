@@ -38,12 +38,16 @@ func (r GlobArgs) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	if err = gobtools.EncodeBool(buf, bool(r.Follow)); err != nil {
 		return err
 	}
+
+	if err = gobtools.EncodeBool(buf, r.FilterDanglingSymlinks); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r GlobArgs) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":pathtools.GlobArgs")
-	hasher.WriteInt(3)
+	hasher.WriteInt(4)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.Pattern)
 	hasher.WriteString(":.[]string")
@@ -55,6 +59,12 @@ func (r GlobArgs) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":pathtools.ShouldFollowSymlinks")
 	hasher.WriteString(":.bool")
 	if bool(r.Follow) {
+		hasher.WriteByte(1)
+	} else {
+		hasher.WriteByte(0)
+	}
+	hasher.WriteString(":.bool")
+	if r.FilterDanglingSymlinks {
 		hasher.WriteByte(1)
 	} else {
 		hasher.WriteByte(0)
@@ -91,6 +101,11 @@ func (r *GlobArgs) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 		return err
 	}
 	r.Follow = ShouldFollowSymlinks(val7)
+
+	err = gobtools.DecodeBool(buf, &r.FilterDanglingSymlinks)
+	if err != nil {
+		return err
+	}
 
 	return err
 }
