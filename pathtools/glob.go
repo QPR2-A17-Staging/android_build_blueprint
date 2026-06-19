@@ -32,13 +32,17 @@ var GlobInvalidRecursiveErr = errors.New("pattern contains other characters betw
 
 // @auto-generate: gob
 type GlobArgs struct {
-	Pattern  string
-	Excludes []string
-	Follow   ShouldFollowSymlinks
+	Pattern                string
+	Excludes               []string
+	Follow                 ShouldFollowSymlinks
+	FilterDanglingSymlinks bool
 }
 
 func (g *GlobArgs) Equal(other GlobArgs) bool {
-	return g.Pattern == other.Pattern && g.Follow == other.Follow && slices.Equal(g.Excludes, other.Excludes)
+	return g.Pattern == other.Pattern &&
+		g.Follow == other.Follow &&
+		g.FilterDanglingSymlinks == other.FilterDanglingSymlinks &&
+		slices.Equal(g.Excludes, other.Excludes)
 }
 
 // GlobResult is a container holding the results of a call to Glob.
@@ -105,15 +109,27 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 		deps = append(deps, matches...)
 	}
 
-	for i, match := range matches {
+	filteredMatches := make([]string, 0, len(matches))
+	for _, match := range matches {
 		var info os.FileInfo
 		if follow == DontFollowSymlinks {
 			info, err = fs.Lstat(match)
+			if err == nil && args.FilterDanglingSymlinks {
+				_, err = fs.Stat(match)
+				if os.IsNotExist(err) {
+					// Is a dangling symlink, filter it out
+					continue
+				}
+			}
 		} else {
 			info, err = fs.Stat(match)
-			if err != nil && os.IsNotExist(err) {
+			if os.IsNotExist(err) {
 				// ErrNotExist from Stat may be due to a dangling symlink, retry with lstat.
 				info, err = fs.Lstat(match)
+				if err == nil && args.FilterDanglingSymlinks {
+					// Is a dangling symlink, filter it out
+					continue
+				}
 			}
 		}
 		if err != nil {
@@ -121,8 +137,14 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 		}
 
 		if info.IsDir() {
-			matches[i] = match + "/"
+			match = match + "/"
 		}
+		filteredMatches = append(filteredMatches, match)
+	}
+	if len(filteredMatches) == 0 {
+		matches = nil
+	} else {
+		matches = filteredMatches
 	}
 
 	return GlobResult{

@@ -33,7 +33,7 @@ import (
 // globFileMagic is the header used at the top of the glob cache file.  Any change to the
 // on-disk format of the cache should be accompanied by a change to the magic string to
 // avoid exposing the decoder to an unexpected format.
-const globFileMagic = "Soong glob file version 2\n"
+const globFileMagic = "Soong glob file version 3\n"
 
 // globFileEncoder writes a list of globs to a cache file.  It's helpers are conceptually
 // similar to the ones in the gobtools package, and the encoder is similar to the
@@ -105,6 +105,10 @@ func (e *globFileEncoder) encode(globs []GlobResult) error {
 			return err
 		}
 		err = e.writeBool(glob.Args.Follow == FollowSymlinks)
+		if err != nil {
+			return err
+		}
+		err = e.writeBool(glob.Args.FilterDanglingSymlinks)
 		if err != nil {
 			return err
 		}
@@ -198,27 +202,38 @@ func (d *globFileDecoder) decode() (GlobResult, error) {
 	var glob GlobResult
 	var err error
 	d.n -= 1
+
 	glob.Args.Pattern, err = d.readString()
 	if err != nil {
 		return GlobResult{}, err
 	}
+
 	glob.Args.Excludes, err = d.readStringList()
 	if err != nil {
 		return GlobResult{}, err
 	}
+
 	follow, err := d.readBool()
 	if err != nil {
 		return GlobResult{}, err
 	}
 	glob.Args.Follow = ShouldFollowSymlinks(follow)
+
+	glob.Args.FilterDanglingSymlinks, err = d.readBool()
+	if err != nil {
+		return GlobResult{}, err
+	}
+
 	glob.Matches, err = d.readStringList()
 	if err != nil {
 		return GlobResult{}, err
 	}
+
 	glob.Deps, err = d.readStringList()
 	if err != nil {
 		return GlobResult{}, err
 	}
+
 	return glob, err
 }
 
