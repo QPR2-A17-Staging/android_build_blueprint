@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/blueprint/gobtools"
 	"github.com/google/blueprint/parser"
+	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 	"github.com/google/blueprint/uniquelist"
 )
@@ -151,7 +152,7 @@ func (b *baseTestModule) GenerateBuildActions(ctx ModuleContext) {
 		})
 	}
 	for _, src := range b.properties.Srcs {
-		ctx.GlobWithDeps(src, b.properties.Exclude_srcs)
+		ctx.Glob(pathtools.GlobArgs{Pattern: src, Excludes: b.properties.Exclude_srcs})
 	}
 	ctx.VisitDirectDeps(func(module Module) {
 		OtherModuleProvider(ctx, module, IncrementalTestProviderKey)

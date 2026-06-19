@@ -110,9 +110,9 @@ func (m *moduleInfo) restoreModuleBuildActions(ctx *Context) bool {
 		return false
 	}
 	for _, glob := range data.GlobCache {
-		result, err := ctx.glob(glob.Pattern, glob.Excludes)
+		result, err := ctx.glob(glob.Args)
 		if err != nil {
-			panic(newPanicErrorf(err, "failed to glob for cached module: %s %s %v", m.Name(), glob.Pattern, glob.Excludes))
+			panic(newPanicErrorf(err, "failed to glob for cached module: %s %s %v", m.Name(), glob.Args.Pattern, glob.Args.Excludes))
 		}
 		hash, err := proptools.CalculateHash(stringList(result))
 		if err != nil {

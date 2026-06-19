@@ -25,15 +25,14 @@ import (
 func TestEncodeDecodeGlobCache(t *testing.T) {
 	globs := []GlobResult{
 		{
-			Pattern: "*/*.go",
+			Args:    GlobArgs{Pattern: "*/*.go", FilterDanglingSymlinks: true},
 			Deps:    []string{"a", "b"},
 			Matches: []string{"a/a.go", "b/b.go"},
 		},
 		{
-			Pattern:  "*/*.c",
-			Excludes: []string{"*/a.c", "*/b.c"},
-			Deps:     []string{"c", "d"},
-			Matches:  []string{"c/c.c", "d/d.c"},
+			Args:    GlobArgs{Pattern: "*/*.c", Excludes: []string{"*/a.c", "*/b.c"}, FilterDanglingSymlinks: false},
+			Deps:    []string{"c", "d"},
+			Matches: []string{"c/c.c", "d/d.c"},
 		},
 	}
 

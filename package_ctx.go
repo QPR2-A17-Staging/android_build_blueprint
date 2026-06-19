@@ -22,6 +22,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/google/blueprint/pathtools"
 )
 
 // A PackageContext provides a way to create package-scoped Ninja pools,
@@ -319,22 +321,21 @@ type variableFunc struct {
 
 // VariableFuncContext is passed to VariableFunc functions.
 type VariableFuncContext interface {
-	// GlobWithDeps returns a list of files and directories that match the
-	// specified pattern but do not match any of the patterns in excludes.
+	// Glob returns a list of files and directories that match the
+	// specified pattern, and are also subject to the other things in GlobArgs.
 	// Any directories will have a '/' suffix.  It also adds efficient
 	// dependencies to rerun the primary builder whenever a file matching
 	// the pattern as added or removed, without rerunning if a file that
 	// does not match the pattern is added to a searched directory.
-	GlobWithDeps(globPattern string, excludes []string) ([]string, error)
+	Glob(pathtools.GlobArgs) ([]string, error)
 }
 
 type variableFuncContext struct {
 	context *Context
 }
 
-func (v *variableFuncContext) GlobWithDeps(pattern string,
-	excludes []string) ([]string, error) {
-	return v.context.glob(pattern, excludes)
+func (v *variableFuncContext) Glob(args pathtools.GlobArgs) ([]string, error) {
+	return v.context.glob(args)
 }
 
 // VariableFunc returns a Variable whose value is determined by a function that

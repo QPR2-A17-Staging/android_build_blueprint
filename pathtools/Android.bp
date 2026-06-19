@@ -3,12 +3,15 @@ bootstrap_go_package {
     pkgPath: "github.com/google/blueprint/pathtools",
     deps: [
         "blueprint-deptools",
+        "blueprint-gobtools",
+        "blueprint-proptools",
     ],
     srcs: [
         "fs.go",
         "glob.go",
         "glob_cache.go",
         "lists.go",
+        "pathtools_enc.go",
         "truncate_on_close.go",
     ],
     testData: [

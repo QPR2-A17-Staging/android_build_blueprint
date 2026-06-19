@@ -734,13 +734,12 @@ type providerInfo struct {
 
 // @auto-generate: gob
 type globResultCache struct {
-	Pattern  string
-	Excludes []string
-	Result   proptools.Hash
+	Args   pathtools.GlobArgs
+	Result proptools.Hash
 }
 
 func (g *globResultCache) equal(other globResultCache) bool {
-	return g.Result == other.Result && g.Pattern == other.Pattern && slices.Equal(g.Excludes, other.Excludes)
+	return g.Result == other.Result && g.Args.Equal(other.Args)
 }
 
 type moduleIncrementalInfo struct {
@@ -2021,7 +2020,7 @@ func (c *Context) findBuildBlueprints(dir string, build []string,
 		var matches []string
 		var err error
 
-		matches, err = c.glob(pattern, nil)
+		matches, err = c.glob(pathtools.GlobArgs{Pattern: pattern})
 
 		if err != nil {
 			errs = append(errs, &BlueprintError{
@@ -2063,7 +2062,7 @@ func (c *Context) findSubdirBlueprints(dir string, subdirs []string, subdirsPos 
 		var matches []string
 		var err error
 
-		matches, err = c.glob(pattern, nil)
+		matches, err = c.glob(pathtools.GlobArgs{Pattern: pattern})
 
 		if err != nil {
 			errs = append(errs, &BlueprintError{
@@ -3759,7 +3758,8 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
 							targetMap[baseName] = true
 							foundCount++
 						}
-					} else if supportMap[m.name] {
+						// TODO(b/514722897): remove this workaround for prebuilt modules.
+					} else if supportMap[m.name] || strings.HasPrefix(m.name, "prebuilt_") {
 						m.passive = false
 						requested = append(requested, m.modules...)
 					} else {
@@ -4583,9 +4583,9 @@ func (c *Context) restoreSingleton(info *singletonInfo) {
 	}
 
 	for _, glob := range data.GlobCache {
-		result, err := c.glob(glob.Pattern, glob.Excludes)
+		result, err := c.glob(glob.Args)
 		if err != nil {
-			panic(newPanicErrorf(err, "failed to glob for cached singleton: %s %s %v", info.name, glob.Pattern, glob.Excludes))
+			panic(newPanicErrorf(err, "failed to glob for cached singleton: %s %s %v", info.name, glob.Args.Pattern, glob.Args.Excludes))
 		}
 		hash, err := proptools.CalculateHash(stringList(result))
 		if err != nil {
