@@ -670,6 +670,30 @@ func TestParseFailsForModuleWithoutName(t *testing.T) {
 	}
 }
 
+type mockTransitionMutator struct{}
+
+func (mockTransitionMutator) TransitionInfoFromVariation(s string) (TransitionInfo, error) {
+	return testTransitionInfo{variation: s}, nil
+}
+
+func (mockTransitionMutator) Split(ctx BaseModuleContext) []TransitionInfo {
+	return []TransitionInfo{testTransitionInfo{variation: ""}}
+}
+
+func (mockTransitionMutator) SplitOnDemand(ctx BaseModuleContext) []TransitionInfo {
+	return nil
+}
+
+func (mockTransitionMutator) OutgoingTransition(ctx OutgoingTransitionContext, sourceVariation TransitionInfo) TransitionInfo {
+	return testTransitionInfo{variation: "outgoing_variant"}
+}
+
+func (mockTransitionMutator) IncomingTransition(ctx IncomingTransitionContext, incomingVariation TransitionInfo) TransitionInfo {
+	return testTransitionInfo{variation: "incoming_variant"}
+}
+
+func (mockTransitionMutator) Mutate(ctx BottomUpMutatorContext, variation TransitionInfo) {}
+
 func Test_findVariant(t *testing.T) {
 	module := &moduleInfo{
 		variant: variant{
@@ -693,13 +717,43 @@ func Test_findVariant(t *testing.T) {
 		return group
 	}
 
+	transitionPossibleDeps := makeDependencyGroup(
+		&moduleInfo{
+			variant: variant{
+				name: "normal",
+				variations: variationMap{
+					map[string]string{
+						"normal": "normal",
+					},
+				},
+			},
+		},
+		&moduleInfo{
+			variant: variant{
+				name: "incoming_variant",
+				variations: variationMap{
+					map[string]string{
+						"normal": "normal",
+						"trans":  "incoming_variant",
+					},
+				},
+			},
+		},
+	)
+
+	setupTransitionMutatorCtx := func(ctx *Context) {
+		ctx.RegisterTransitionMutator("trans", mockTransitionMutator{})
+		ctx.completedTransitionMutators = 1
+	}
+
 	tests := []struct {
-		name         string
-		possibleDeps *moduleGroup
-		variations   []Variation
-		far          bool
-		reverse      bool
-		want         string
+		name            string
+		setupCtx        func(ctx *Context)
+		possibleDeps    *moduleGroup
+		variations      []Variation
+		far             bool
+		skipTransitions bool
+		want            string
 	}{
 		{
 			name: "AddVariationDependencies(nil)",
@@ -716,10 +770,10 @@ func Test_findVariant(t *testing.T) {
 					},
 				},
 			),
-			variations: nil,
-			far:        false,
-			reverse:    false,
-			want:       "normal",
+			variations:      nil,
+			far:             false,
+			skipTransitions: false,
+			want:            "normal",
 		},
 		{
 			name: "AddVariationDependencies(a)",
@@ -737,10 +791,10 @@ func Test_findVariant(t *testing.T) {
 					},
 				},
 			),
-			variations: []Variation{{"a", "a"}},
-			far:        false,
-			reverse:    false,
-			want:       "normal_a",
+			variations:      []Variation{{"a", "a"}},
+			far:             false,
+			skipTransitions: false,
+			want:            "normal_a",
 		},
 		{
 			name: "AddFarVariationDependencies(far)",
@@ -763,16 +817,37 @@ func Test_findVariant(t *testing.T) {
 					},
 				},
 			),
-			variations: []Variation{{"far", "far"}},
-			far:        true,
-			reverse:    false,
-			want:       "far",
+			variations:      []Variation{{"far", "far"}},
+			far:             true,
+			skipTransitions: false,
+			want:            "far",
+		},
+		{
+			name:            "skipTransitions = true",
+			setupCtx:        setupTransitionMutatorCtx,
+			possibleDeps:    transitionPossibleDeps,
+			variations:      nil,
+			far:             false,
+			skipTransitions: true,
+			want:            "normal",
+		},
+		{
+			name:            "skipTransitions = false",
+			setupCtx:        setupTransitionMutatorCtx,
+			possibleDeps:    transitionPossibleDeps,
+			variations:      nil,
+			far:             false,
+			skipTransitions: false,
+			want:            "incoming_variant",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := NewContext()
-			got, _, errs := ctx.findVariant(nil, module, nil, tt.possibleDeps, tt.variations, tt.far, tt.reverse, -1)
+			if tt.setupCtx != nil {
+				tt.setupCtx(ctx)
+			}
+			got, _, errs := ctx.findVariant(nil, module, nil, tt.possibleDeps, tt.variations, tt.far, tt.skipTransitions, -1)
 			if errs != nil {
 				t.Fatal(errs)
 			}
