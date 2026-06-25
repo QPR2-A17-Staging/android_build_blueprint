@@ -481,18 +481,21 @@ func (group *moduleGroup) registerSupportedVariants(mutatorName string, infos Tr
 //
 // To reduce duplicate reruns, it stores the results in a map.
 func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, depTag DependencyTag, possibleDeps *moduleGroup, variant variationMap,
-	requestedVariations []Variation, far bool, moduleOutgoingTransitionInfos []TransitionInfo) (*moduleInfo, []error) {
+	requestedVariations []Variation, far bool, moduleOutgoingTransitionInfos []TransitionInfo, skipTransitions bool) (*moduleInfo, []error) {
 	createVariantOnDemand := func() (*moduleInfo, []error) {
 		var variantOnDemand *moduleInfo
 		var errs []error
 		if possibleDeps.coreModuleInfo.factory == nil {
 			return variantOnDemand, errs
 		}
-		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
+		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant.clone())
 		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
-		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
+		variantClone := variant.clone()
+		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variantClone, requestedVariations, far, onDemandVariantForIncomingTransition)
 
 		if len(errs) > 0 || onDemandVariantForIncomingTransition.createdOnDemandIncompatible {
+			variantOnDemand = nil
+		} else if skipTransitions && !onDemandVariantForIncomingTransition.requestedOnDemandVariant.equal(variant) {
 			variantOnDemand = nil
 		} else {
 			variantOnDemand = c.createVariantOnDemand(possibleDeps, onDemandVariantForIncomingTransition.requestedOnDemandVariant.clone())
@@ -2735,7 +2738,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	}
 
 	if foundDep == nil { // Check if the dependency can be created on-demand.
-		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos); variantOnDemand != nil {
+		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos, skipTransitions); variantOnDemand != nil {
 			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
 			foundDep.requestedOnDemandTransitionInfos = slices.Clone(variantOnDemand.requestedOnDemandTransitionInfos)
 			foundDep.finishedMutator = mutatorIndex
