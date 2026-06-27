@@ -124,9 +124,9 @@ func (p *printer) printExpression(value Expression) {
 		}
 		p.printToken(s, v.LiteralPos)
 	case *Int64:
-		p.printToken(strconv.FormatInt(v.Value, 10), v.LiteralPos)
+		p.printInt(v)
 	case *String:
-		p.printToken(strconv.Quote(v.Value), v.LiteralPos)
+		p.printString(v)
 	case *List:
 		p.printList(v.Values, v.LBracePos, v.RBracePos)
 	case *Map:
@@ -180,7 +180,7 @@ func (p *printer) printSelect(s *Select) {
 		p.printToken(c.FunctionName, c.position)
 		p.printToken("(", c.position)
 		for i, arg := range c.Args {
-			p.printToken(strconv.Quote(arg.Value), arg.LiteralPos)
+			p.printString(&arg)
 			if i < len(c.Args)-1 {
 				p.printToken(",", arg.LiteralPos)
 				p.requestSpace()
@@ -236,6 +236,18 @@ func (p *printer) printSelect(s *Select) {
 	print_append()
 }
 
+func (p *printer) printString(s *String) {
+	if s.RawString {
+		p.printToken("`"+s.Value+"`", s.LiteralPos)
+	} else {
+		p.printToken(strconv.Quote(s.Value), s.LiteralPos)
+	}
+}
+
+func (p *printer) printInt(i *Int64) {
+	p.printToken(strconv.FormatInt(i.Value, 10), i.LiteralPos)
+}
+
 func (p *printer) printSelectPattern(pat SelectPattern) {
 	switch pat := pat.Value.(type) {
 	case *String:
@@ -244,7 +256,7 @@ func (p *printer) printSelectPattern(pat SelectPattern) {
 		} else if pat.Value == any_select_branch_name {
 			p.printToken("any", pat.LiteralPos)
 		} else {
-			p.printToken(strconv.Quote(pat.Value), pat.LiteralPos)
+			p.printString(pat)
 		}
 	case *Bool:
 		s := "false"
