@@ -156,13 +156,14 @@ func (c *Context) RestoreGlobsFromCache(finalOutFile string) error {
 // globKey combines a pattern and a list of excludes into a hashable struct to be used as a key in
 // a map.
 type globKey struct {
-	pattern  string
-	excludes string
-	follow   bool
+	pattern                string
+	excludes               string
+	follow                 bool
+	filterDanglingSymlinks bool
 }
 
 func (k *globKey) String() string {
-	return fmt.Sprintf("globKey{pattern: %q, excludes: %q, follow: %t}", k.pattern, k.excludes, k.follow)
+	return fmt.Sprintf("globKey{pattern: %q, excludes: %q, follow: %t, filterDanglingSymlinks: %t}", k.pattern, k.excludes, k.follow, k.filterDanglingSymlinks)
 }
 
 type globsMapEntry struct {
@@ -174,8 +175,9 @@ type globsMapEntry struct {
 // usable as a key in a map.
 func globToKey(args pathtools.GlobArgs) globKey {
 	return globKey{
-		pattern:  args.Pattern,
-		excludes: strings.Join(args.Excludes, "|"),
-		follow:   bool(args.Follow),
+		pattern:                args.Pattern,
+		excludes:               strings.Join(args.Excludes, "|"),
+		follow:                 bool(args.Follow),
+		filterDanglingSymlinks: args.FilterDanglingSymlinks,
 	}
 }
