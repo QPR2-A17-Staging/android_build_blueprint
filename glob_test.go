@@ -15,6 +15,7 @@
 package blueprint
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/blueprint/pathtools"
@@ -55,5 +56,32 @@ func TestGlobCache(t *testing.T) {
 	}
 	if len(matches) != 1 || matches[0] != "a/a" {
 		t.Error(`expected ["a/a"], got`, matches)
+	}
+}
+
+func TestFilterDanglingSymlinks(t *testing.T) {
+	ctx := NewContext()
+	ctx.MockFileSystem(map[string][]byte{
+		"Android.bp": nil,
+		"a/a":        nil,
+		"a/b":        nil,
+		"a/c -> b":   nil,
+		"a/d -> e":   nil,
+	})
+
+	matches, err := ctx.glob(pathtools.GlobArgs{Pattern: "a/*"})
+	if err != nil {
+		t.Error("unexpected error", err)
+	}
+	if !slices.Equal(matches, []string{"a/a", "a/b", "a/c", "a/d"}) {
+		t.Error(`expected ["a/a", "a/b", "a/c", "a/d"], got`, matches)
+	}
+
+	matches2, err := ctx.glob(pathtools.GlobArgs{Pattern: "a/*", FilterDanglingSymlinks: true})
+	if err != nil {
+		t.Error("unexpected error", err)
+	}
+	if !slices.Equal(matches2, []string{"a/a", "a/b", "a/c"}) {
+		t.Error(`expected ["a/a", "a/b", "a/c"], got`, matches2)
 	}
 }
