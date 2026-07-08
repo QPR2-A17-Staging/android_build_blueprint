@@ -147,20 +147,18 @@ var (
 
 	generateBuildNinja = pctx.StaticRule("build.ninja",
 		blueprint.RuleParams{
-			// TODO: it's kinda ugly that some parameters are computed from
-			// environment variables and some from Ninja parameters, but it's probably
-			// better to not to touch that while Blueprint and Soong are separate
 			// NOTE: The spaces at EOL are important because otherwise Ninja would
 			// omit all spaces between the different options.
-			Command: `cd "$$(dirname "$builder")" && ` +
-				`BUILDER="$$PWD/$$(basename "$builder")" && ` +
+			Command: `TOP="$$PWD" && ` +
+				`BUILDER="$$(${toybox} realpath "$builder")" && ` +
+				`TOYBOX="$$(${toybox} realpath "${toybox}")" && ` +
 				`cd / && ` +
-				`env -i $env "$$BUILDER" ` +
+				`"$$TOYBOX" env -i $env "$$BUILDER" ` +
 				`    --top "$$TOP" ` +
 				`    --soong_out "$soongOutDir" ` +
 				`    --out "$outDir" ` +
 				`    $extra`,
-			CommandDeps:     []string{"$builder"},
+			CommandDeps:     []string{"$builder", "${toybox}"},
 			Description:     "$builder $out",
 			Deps:            blueprint.DepsGCC,
 			Depfile:         "$out.d",
