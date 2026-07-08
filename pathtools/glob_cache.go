@@ -423,17 +423,25 @@ func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([
 	}
 
 	var restoredGlobs []GlobResult
-	doneCh := make(chan bool)
+	doneCh := make(chan struct{})
 	go func() {
+		defer close(doneCh)
 		for {
 			select {
-			case err := <-errChan:
-				if errFromCheckGlob == nil {
+			case err, ok := <-errChan:
+				if !ok {
+					errChan = nil
+				} else if errFromCheckGlob == nil {
 					errFromCheckGlob = err
 				}
-			case restoredGlob := <-restoredGlobsChan:
-				restoredGlobs = append(restoredGlobs, restoredGlob)
-			case <-doneCh:
+			case restoredGlob, ok := <-restoredGlobsChan:
+				if !ok {
+					restoredGlobsChan = nil
+				} else {
+					restoredGlobs = append(restoredGlobs, restoredGlob)
+				}
+			}
+			if errChan == nil && restoredGlobsChan == nil {
 				return
 			}
 		}
@@ -447,14 +455,16 @@ func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([
 	close(cachedGlobsChan)
 
 	wg.Wait()
-	close(doneCh)
+	close(restoredGlobsChan)
+	close(errChan)
+	<-doneCh
 
 	if errFromCheckGlob != nil {
 		return nil, metrics, errFromCheckGlob
 	}
 
-	if errFromDecoder() != nil {
-		return nil, metrics, fmt.Errorf("failed to decode glob file: %w", errFromCheckGlob)
+	if err := errFromDecoder(); err != nil {
+		return nil, metrics, fmt.Errorf("failed to decode glob file: %w", err)
 	}
 
 	metrics.RestoredGlobs = uint64(len(restoredGlobs))
