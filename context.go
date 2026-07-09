@@ -481,18 +481,21 @@ func (group *moduleGroup) registerSupportedVariants(mutatorName string, infos Tr
 //
 // To reduce duplicate reruns, it stores the results in a map.
 func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, depTag DependencyTag, possibleDeps *moduleGroup, variant variationMap,
-	requestedVariations []Variation, far bool, moduleOutgoingTransitionInfos []TransitionInfo) (*moduleInfo, []error) {
+	requestedVariations []Variation, far bool, moduleOutgoingTransitionInfos []TransitionInfo, skipTransitions bool) (*moduleInfo, []error) {
 	createVariantOnDemand := func() (*moduleInfo, []error) {
 		var variantOnDemand *moduleInfo
 		var errs []error
 		if possibleDeps.coreModuleInfo.factory == nil {
 			return variantOnDemand, errs
 		}
-		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant)
+		onDemandVariantForIncomingTransition := c.createVariantOnDemand(possibleDeps, variant.clone())
 		onDemandVariantForIncomingTransition.noDepProvidersInVariantResolution = true
-		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variant, requestedVariations, far, onDemandVariantForIncomingTransition)
+		variantClone := variant.clone()
+		_, _, errs = c.applyTransitions(config, module, depTag, possibleDeps, variantClone, requestedVariations, far, onDemandVariantForIncomingTransition)
 
 		if len(errs) > 0 || onDemandVariantForIncomingTransition.createdOnDemandIncompatible {
+			variantOnDemand = nil
+		} else if skipTransitions && !onDemandVariantForIncomingTransition.requestedOnDemandVariant.equal(variant) {
 			variantOnDemand = nil
 		} else {
 			variantOnDemand = c.createVariantOnDemand(possibleDeps, onDemandVariantForIncomingTransition.requestedOnDemandVariant.clone())
@@ -2632,7 +2635,7 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 }
 
 func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyTag,
-	possibleDeps *moduleGroup, requestedVariations []Variation, far bool, reverse bool, mutatorIndex int) (*moduleInfo, variationMap, []error) {
+	possibleDeps *moduleGroup, requestedVariations []Variation, far bool, skipTransitions bool, mutatorIndex int) (*moduleInfo, variationMap, []error) {
 
 	// We can't just append variant.Variant to module.dependencyVariant.variantName and
 	// compare the strings because the result won't be in mutator registration order.
@@ -2662,7 +2665,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	newVariantBeforeTransitions := newVariant.clone()
 	var moduleOutgoingTransitionInfos []TransitionInfo
 
-	if !reverse {
+	if !skipTransitions {
 		var errs []error
 		newVariant, moduleOutgoingTransitionInfos, errs = c.applyTransitions(config, module, depTag, possibleDeps, newVariant, requestedVariations, far, nil)
 		if len(errs) > 0 {
@@ -2735,7 +2738,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	}
 
 	if foundDep == nil { // Check if the dependency can be created on-demand.
-		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos); variantOnDemand != nil {
+		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos, skipTransitions); variantOnDemand != nil {
 			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
 			foundDep.requestedOnDemandTransitionInfos = slices.Clone(variantOnDemand.requestedOnDemandTransitionInfos)
 			foundDep.finishedMutator = mutatorIndex
@@ -2748,7 +2751,7 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 	return foundDep, newVariant, nil
 }
 func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
-	tag DependencyTag, depName string, far bool, predicate AddDependencyPredicate) (*moduleInfo, []error) {
+	tag DependencyTag, depName string, far bool, predicate AddDependencyPredicate, skipTransitions bool) (*moduleInfo, []error) {
 	if _, ok := tag.(BaseDependencyTag); ok {
 		panic("BaseDependencyTag is not allowed to be used directly!")
 	}
@@ -2758,7 +2761,7 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 		return nil, c.discoveredMissingDependencies(module, depName, variationMap{})
 	}
 
-	foundDep, newVariant, errs := c.findVariant(config, module, tag, possibleDeps, variations, far, false, mutator.index)
+	foundDep, newVariant, errs := c.findVariant(config, module, tag, possibleDeps, variations, far, skipTransitions, mutator.index)
 	if errs != nil {
 		return nil, errs
 	}

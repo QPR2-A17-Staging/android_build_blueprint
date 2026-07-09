@@ -56,59 +56,59 @@ func expectedErrors(t *testing.T, errs []error, expectedMessages ...string) {
 	}
 }
 
-func TestAddVariationDependencies(t *testing.T) {
-	runWithFailures := func(ctx *Context, expectedErr string) {
-		t.Helper()
-		bp := `
-			test {
-				name: "foo",
-			}
-
-			test {
-				name: "bar",
-			}
-		`
-
-		mockFS := map[string][]byte{
-			"Android.bp": []byte(bp),
+func runModuleCtxTestWithFailures(t *testing.T, ctx *Context, expectedErr string) {
+	t.Helper()
+	bp := `
+		test {
+			name: "foo",
 		}
 
-		ctx.MockFileSystem(mockFS)
+		test {
+			name: "bar",
+		}
+	`
 
-		_, errs := ctx.ParseFileList(".", []string{"Android.bp"}, nil)
-		if len(errs) > 0 {
-			t.Errorf("unexpected parse errors:")
+	mockFS := map[string][]byte{
+		"Android.bp": []byte(bp),
+	}
+
+	ctx.MockFileSystem(mockFS)
+
+	_, errs := ctx.ParseFileList(".", []string{"Android.bp"}, nil)
+	if len(errs) > 0 {
+		t.Errorf("unexpected parse errors:")
+		for _, err := range errs {
+			t.Errorf("  %s", err)
+		}
+	}
+
+	_, errs = ctx.ResolveDependencies(nil)
+	if len(errs) > 0 {
+		if expectedErr == "" {
+			t.Errorf("unexpected dep errors:")
 			for _, err := range errs {
 				t.Errorf("  %s", err)
 			}
-		}
-
-		_, errs = ctx.ResolveDependencies(nil)
-		if len(errs) > 0 {
-			if expectedErr == "" {
-				t.Errorf("unexpected dep errors:")
-				for _, err := range errs {
-					t.Errorf("  %s", err)
-				}
-			} else {
-				for _, err := range errs {
-					if strings.Contains(err.Error(), expectedErr) {
-						continue
-					} else {
-						t.Errorf("unexpected dep error: %s", err)
-					}
+		} else {
+			for _, err := range errs {
+				if strings.Contains(err.Error(), expectedErr) {
+					continue
+				} else {
+					t.Errorf("unexpected dep error: %s", err)
 				}
 			}
-		} else if expectedErr != "" {
-			t.Errorf("missing dep error: %s", expectedErr)
 		}
+	} else if expectedErr != "" {
+		t.Errorf("missing dep error: %s", expectedErr)
 	}
+}
 
-	run := func(ctx *Context) {
-		t.Helper()
-		runWithFailures(ctx, "")
-	}
+func runModuleCtxTest(t *testing.T, ctx *Context) {
+	t.Helper()
+	runModuleCtxTestWithFailures(t, ctx, "")
+}
 
+func TestAddVariationDependencies(t *testing.T) {
 	t.Run("parallel", func(t *testing.T) {
 		ctx := NewContext()
 		ctx.RegisterModuleType("test", newModuleCtxTestModule)
@@ -116,7 +116,7 @@ func TestAddVariationDependencies(t *testing.T) {
 		depsMutator := addVariantDepsResultMutator(nil, nil, "foo", "bar", results)
 		ctx.RegisterBottomUpMutator("deps", depsMutator)
 
-		run(ctx)
+		runModuleCtxTest(t, ctx)
 
 		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
 		bar := ctx.moduleGroupFromName("bar", nil).moduleByVariantName("")
@@ -136,7 +136,7 @@ func TestAddVariationDependencies(t *testing.T) {
 		results := make(map[string][]ModuleProxy)
 		depsMutator := addVariantDepsResultMutator(nil, nil, "foo", "baz", results)
 		ctx.RegisterBottomUpMutator("deps", depsMutator)
-		runWithFailures(ctx, `"foo" depends on undefined module "baz"`)
+		runModuleCtxTestWithFailures(t, ctx, `"foo" depends on undefined module "baz"`)
 
 		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
 
@@ -156,7 +156,7 @@ func TestAddVariationDependencies(t *testing.T) {
 		results := make(map[string][]ModuleProxy)
 		depsMutator := addVariantDepsResultMutator(nil, nil, "foo", "baz", results)
 		ctx.RegisterBottomUpMutator("deps", depsMutator)
-		run(ctx)
+		runModuleCtxTest(t, ctx)
 
 		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
 
@@ -169,6 +169,134 @@ func TestAddVariationDependencies(t *testing.T) {
 		}
 	})
 
+}
+
+// TestAddExactDependencyIf tests adding dependencies conditionally without applying transition mutator transformations.
+func TestAddExactDependencyIf(t *testing.T) {
+	// Tests that when predicate returns true and an exact matching variant exists, the dependency is added.
+	t.Run("parallel", func(t *testing.T) {
+		ctx := NewContext()
+		ctx.RegisterModuleType("test", newModuleCtxTestModule)
+		results := make(map[string][]ModuleProxy)
+		predicateCalled := false
+		depsMutator := func(mctx BottomUpMutatorContext) {
+			if mctx.ModuleName() == "foo" {
+				ret := mctx.AddExactDependencyIf(mctx.Module(), nil, func(from Module, to Module) bool {
+					predicateCalled = true
+					return true
+				}, "bar")
+				results[mctx.ModuleName()] = ret
+			}
+		}
+		ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+		runModuleCtxTest(t, ctx)
+
+		// Verify that predicate was evaluated
+		if !predicateCalled {
+			t.Errorf("expected predicate to be called")
+		}
+
+		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
+		bar := ctx.moduleGroupFromName("bar", nil).moduleByVariantName("")
+
+		// Verify that dependency was added to module's forwardDeps
+		if g, w := foo.forwardDeps, []*moduleInfo{bar}; !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected foo deps to be %q, got %q", w, g)
+		}
+
+		// Verify that AddExactDependencyIf returned a slice containing the resolved ModuleProxy
+		if g, w := results["foo"], []ModuleProxy{{bar}}; !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected AddExactDependencyIf return value to be %q, got %q", w, g)
+		}
+	})
+
+	// Tests that when predicate returns false, the dependency is not added to forwardDeps.
+	t.Run("predicate false", func(t *testing.T) {
+		ctx := NewContext()
+		ctx.RegisterModuleType("test", newModuleCtxTestModule)
+		results := make(map[string][]ModuleProxy)
+		predicateCalled := false
+		depsMutator := func(mctx BottomUpMutatorContext) {
+			if mctx.ModuleName() == "foo" {
+				ret := mctx.AddExactDependencyIf(mctx.Module(), nil, func(from Module, to Module) bool {
+					predicateCalled = true
+					return false
+				}, "bar")
+				results[mctx.ModuleName()] = ret
+			}
+		}
+		ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+		runModuleCtxTest(t, ctx)
+
+		// Verify that predicate was evaluated
+		if !predicateCalled {
+			t.Errorf("expected predicate to be called")
+		}
+
+		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
+
+		// Verify that dependency was NOT added to module's forwardDeps since predicate returned false
+		if g, w := foo.forwardDeps, []*moduleInfo(nil); !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected foo deps to be %q, got %q", w, g)
+		}
+
+		// Verify that AddExactDependencyIf returned ModuleProxy{nil} for the unadded dependency
+		if g, w := results["foo"], []ModuleProxy{{nil}}; !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected AddExactDependencyIf return value to be %q, got %q", w, g)
+		}
+	})
+
+	// Tests that AddExactDependencyIf skips transition mutator transformations and fails if no exact variant match exists.
+	t.Run("no exact match", func(t *testing.T) {
+		ctx := NewContext()
+		ctx.RegisterModuleType("test", newModuleCtxTestModule)
+		ctx.RegisterTransitionMutator("trans", mockDifferentTransitionMutator{})
+
+		results := make(map[string][]ModuleProxy)
+		predicateCalled := false
+		depsMutator := func(mctx BottomUpMutatorContext) {
+			if mctx.ModuleName() == "foo" {
+				ret := mctx.AddExactDependencyIf(mctx.Module(), nil, func(from Module, to Module) bool {
+					predicateCalled = true
+					return true
+				}, "bar")
+				results[mctx.ModuleName()] = ret
+			}
+		}
+		ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+		runModuleCtxTestWithFailures(t, ctx, `dependency "bar" of "foo" missing variant:`)
+
+		// Verify that predicate was NOT called because no matching variant was found
+		if predicateCalled {
+			t.Errorf("expected predicate to not be called when no exact variant match exists")
+		}
+
+		foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("foo_variant")
+
+		// Verify that dependency was NOT added to module's forwardDeps
+		if g, w := foo.forwardDeps, []*moduleInfo(nil); !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected foo deps to be %q, got %q", w, g)
+		}
+
+		// Verify that AddExactDependencyIf returned ModuleProxy{nil} due to missing matching variant
+		if g, w := results["foo"], []ModuleProxy{{nil}}; !reflect.DeepEqual(g, w) {
+			t.Fatalf("expected AddExactDependencyIf return value to be %q, got %q", w, g)
+		}
+	})
+}
+
+type mockDifferentTransitionMutator struct {
+	mockTransitionMutator
+}
+
+func (mockDifferentTransitionMutator) Split(ctx BaseModuleContext) []TransitionInfo {
+	if ctx.ModuleName() == "bar" {
+		return []TransitionInfo{testTransitionInfo{variation: "bar_variant"}}
+	}
+	return []TransitionInfo{testTransitionInfo{variation: "foo_variant"}}
 }
 
 func TestInvalidModuleNames(t *testing.T) {
