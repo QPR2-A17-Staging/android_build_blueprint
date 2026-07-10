@@ -20,6 +20,39 @@ import (
 	"testing"
 )
 
+type customCopyFromStruct struct {
+	A               string
+	B               []string
+	copiedViaCustom bool
+}
+
+func (c *customCopyFromStruct) CopyFrom(src interface{}) bool {
+	if s, ok := src.(*customCopyFromStruct); ok {
+		c.A = s.A
+		c.B = append([]string(nil), s.B...)
+		c.copiedViaCustom = true
+		return true
+	}
+	return false
+}
+
+func TestCopyPropertiesCopyFromInterface(t *testing.T) {
+	src := &customCopyFromStruct{
+		A: "hello",
+		B: []string{"world"},
+	}
+	dst := &customCopyFromStruct{}
+
+	CopyProperties(reflect.ValueOf(dst), reflect.ValueOf(src))
+
+	if !dst.copiedViaCustom {
+		t.Errorf("CopyProperties failed to invoke CopyFrom interface method")
+	}
+	if dst.A != "hello" || len(dst.B) != 1 || dst.B[0] != "world" {
+		t.Errorf("CopyProperties custom CopyFrom result mismatch: %+v", dst)
+	}
+}
+
 var clonePropertiesTestCases = []struct {
 	in  interface{}
 	out interface{}
@@ -567,5 +600,69 @@ func TestZeroProperties(t *testing.T) {
 			t.Errorf("  expected: %#v", testCase.out)
 			t.Errorf("       got: %#v", got)
 		}
+	}
+}
+
+type benchmarkPropStruct struct {
+	Name         string
+	Enabled      bool
+	HideFromMake bool
+	Tags         []string
+	Deps         []string
+}
+
+type benchmarkPropStructCopier struct {
+	Name         string
+	Enabled      bool
+	HideFromMake bool
+	Tags         []string
+	Deps         []string
+}
+
+func (c *benchmarkPropStructCopier) CopyFrom(src interface{}) bool {
+	if s, ok := src.(*benchmarkPropStructCopier); ok {
+		*c = *s
+		c.Tags = append([]string(nil), s.Tags...)
+		c.Deps = append([]string(nil), s.Deps...)
+		return true
+	}
+	return false
+}
+
+func BenchmarkCopyProperties_Reflective(b *testing.B) {
+	src := &benchmarkPropStruct{
+		Name:         "my_module_name",
+		Enabled:      true,
+		HideFromMake: false,
+		Tags:         []string{"tag1", "tag2", "tag3"},
+		Deps:         []string{"dep1", "dep2", "dep3", "dep4"},
+	}
+	dst := &benchmarkPropStruct{}
+	srcVal := reflect.ValueOf(src)
+	dstVal := reflect.ValueOf(dst)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		CopyProperties(dstVal, srcVal)
+	}
+}
+
+func BenchmarkCopyProperties_PropertyCopier(b *testing.B) {
+	src := &benchmarkPropStructCopier{
+		Name:         "my_module_name",
+		Enabled:      true,
+		HideFromMake: false,
+		Tags:         []string{"tag1", "tag2", "tag3"},
+		Deps:         []string{"dep1", "dep2", "dep3", "dep4"},
+	}
+	dst := &benchmarkPropStructCopier{}
+	srcVal := reflect.ValueOf(src)
+	dstVal := reflect.ValueOf(dst)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		CopyProperties(dstVal, srcVal)
 	}
 }

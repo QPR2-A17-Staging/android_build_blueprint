@@ -16,6 +16,8 @@ package main
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
 	"os"
 	"reflect"
 	"strings"
@@ -546,4 +548,137 @@ func TestCustomHash(t *testing.T) {
 
 func boolPtr(b bool) *bool {
 	return &b
+}
+
+func TestCopyFromGeneratorErrors(t *testing.T) {
+	testCases := []struct {
+		name        string
+		source      string
+		structName  string
+		errContains string
+	}{
+		{
+			name: "unexported private field",
+			source: `package test
+// @auto-generate: copyfrom
+type PrivateFieldProps struct {
+	privateField string
+}`,
+			structName:  "PrivateFieldProps",
+			errContains: "unexported private fields are not allowed",
+		},
+		{
+			name: "map field",
+			source: `package test
+// @auto-generate: copyfrom
+type MapProps struct {
+	M map[string]string
+}`,
+			structName:  "MapProps",
+			errContains: "map field type is unsupported",
+		},
+		{
+			name: "interface field",
+			source: `package test
+// @auto-generate: copyfrom
+type InterfaceProps struct {
+	I interface{}
+}`,
+			structName:  "InterfaceProps",
+			errContains: "interface field type is unsupported",
+		},
+		{
+			name: "any interface field",
+			source: `package test
+// @auto-generate: copyfrom
+type AnyProps struct {
+	A any
+}`,
+			structName:  "AnyProps",
+			errContains: "interface field type any is unsupported",
+		},
+		{
+			name: "channel field",
+			source: `package test
+// @auto-generate: copyfrom
+type ChanProps struct {
+	C chan int
+}`,
+			structName:  "ChanProps",
+			errContains: "channel or function field type is unsupported",
+		},
+		{
+			name: "pointer to struct field",
+			source: `package test
+type Inner struct { Name string }
+// @auto-generate: copyfrom
+type PtrToStructProps struct {
+	S *Inner
+}`,
+			structName:  "PtrToStructProps",
+			errContains: "pointer to struct type Inner is unsupported",
+		},
+		{
+			name: "fixed-length array field",
+			source: `package test
+// @auto-generate: copyfrom
+type FixedArrayProps struct {
+	Arr [4]string
+}`,
+			structName:  "FixedArrayProps",
+			errContains: "fixed-length array is unsupported",
+		},
+		{
+			name: "slice of pointers field",
+			source: `package test
+// @auto-generate: copyfrom
+type SliceOfPtrsProps struct {
+	S []*string
+}`,
+			structName:  "SliceOfPtrsProps",
+			errContains: "slice of pointers element type is unsupported",
+		},
+		{
+			name: "slice of maps field",
+			source: `package test
+// @auto-generate: copyfrom
+type SliceOfMapsProps struct {
+	S []map[string]int
+}`,
+			structName:  "SliceOfMapsProps",
+			errContains: "slice of maps element type is unsupported",
+		},
+		{
+			name: "slice of interfaces field",
+			source: `package test
+// @auto-generate: copyfrom
+type SliceOfInterfacesProps struct {
+	S []any
+}`,
+			structName:  "SliceOfInterfacesProps",
+			errContains: "slice of interfaces element type is unsupported",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "test.go", tc.source, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("failed to parse test source: %v", err)
+			}
+			g := newGobGen()
+			g.curPackage = "test"
+			g.loadTypes(file)
+
+			codeBody := &strings.Builder{}
+			err = g.generateCopyFrom("test", tc.structName, codeBody)
+			if err == nil {
+				t.Fatalf("expected error containing %q for struct %s, but got nil", tc.errContains, tc.structName)
+			}
+			if !strings.Contains(err.Error(), tc.errContains) {
+				t.Errorf("expected error to contain %q, got %q", tc.errContains, err.Error())
+			}
+		})
+	}
 }

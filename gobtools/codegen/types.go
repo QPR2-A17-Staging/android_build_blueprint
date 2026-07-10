@@ -36,6 +36,11 @@ func (t typeReference) fullName() string {
 }
 
 func (g *gobGen) findType(typeRef typeReference) typeDefTypes {
+	// Go basic types (e.g., string, int, bool) have an empty package name
+	// and do not need package AST lookup.
+	if typeRef.pkgName == "" {
+		return Unknown
+	}
 	if _, ok := g.pkgStructs[typeRef.pkgName]; !ok {
 		g.importPackage(typeRef.pkgName, g.findPackagePath(typeRef.pkgName))
 	}
@@ -105,6 +110,8 @@ func (g *gobGen) findTypeReference(expr ast.Expr, pkgName string) typeReference 
 		typeRef = g.findTypeReference(t.Value, pkgName)
 		keyTypeRef := g.findTypeReference(t.Key, pkgName)
 		typeRef.prefix = "map[" + keyTypeRef.typeName + "]" + typeRef.prefix
+	case *ast.IndexExpr:
+		typeRef = g.findTypeReference(t.X, pkgName)
 	default:
 		panic(fmt.Errorf("unknown type to find name: %T", expr))
 	}

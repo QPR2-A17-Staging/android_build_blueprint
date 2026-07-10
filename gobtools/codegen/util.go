@@ -22,12 +22,19 @@ import (
 )
 
 func findStructs(node *ast.File) []*ast.TypeSpec {
+	structAnnotated := func(doc *ast.CommentGroup) bool {
+		if doc == nil {
+			return false
+		}
+		txt := doc.Text()
+		return strings.Contains(txt, genGobAnnotation) || strings.Contains(txt, genCopyFromAnnotation)
+	}
 	var ret []*ast.TypeSpec
 	for _, decl := range node.Decls {
 		if genDecl, ok := decl.(*ast.GenDecl); ok && genDecl.Tok == token.TYPE {
 			for _, spec := range genDecl.Specs {
 				if typeSpec, ok := spec.(*ast.TypeSpec); ok {
-					if genDecl.Doc != nil && strings.Contains(genDecl.Doc.Text(), genGobAnnotation) {
+					if structAnnotated(genDecl.Doc) {
 						ret = append(ret, typeSpec)
 					}
 				}
@@ -35,6 +42,19 @@ func findStructs(node *ast.File) []*ast.TypeSpec {
 		}
 	}
 	return ret
+}
+
+func hasAnnotation(node *ast.File, typeSpec *ast.TypeSpec, annotation string) bool {
+	for _, decl := range node.Decls {
+		if genDecl, ok := decl.(*ast.GenDecl); ok && genDecl.Tok == token.TYPE {
+			for _, spec := range genDecl.Specs {
+				if spec == typeSpec {
+					return genDecl.Doc != nil && strings.Contains(genDecl.Doc.Text(), annotation)
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (g *gobGen) loadTypes(node *ast.File) {
