@@ -54,11 +54,11 @@ func TestEncodeDecodeGlobCache(t *testing.T) {
 	}
 
 	r := bufio.NewReader(buf)
-	decoder, err := newGlobFileDecoder(r)
+	decoder, err := NewGlobFileDecoder(r)
 	if err != nil {
 		t.Fatalf("failed to create decoder: %s", err)
 	}
-	i, errPromise := decoder.iter()
+	i, errPromise := decoder.Iter()
 	decodedGlobs := slices.Collect(i)
 	if err := errPromise(); err != nil {
 		t.Fatalf("failed to decode globs: %s", err)
@@ -232,5 +232,3 @@ func TestRestoreGlobsFromCache_PartialChanged(t *testing.T) {
 		t.Errorf("expected 1 restored glob, got %d", len(restored))
 	}
 }
-
-

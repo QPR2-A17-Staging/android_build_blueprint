@@ -124,25 +124,25 @@ func (e *globFileEncoder) encode(globs []GlobResult) error {
 	return nil
 }
 
-type globFileDecoder struct {
+type GlobFileDecoder struct {
 	r *bufio.Reader
 	n int
 }
 
-var errBadMagic = errors.New("bad glob file magic")
+var ErrBadMagic = errors.New("bad glob file magic")
 
-func newGlobFileDecoder(r *bufio.Reader) (*globFileDecoder, error) {
+func NewGlobFileDecoder(r *bufio.Reader) (*GlobFileDecoder, error) {
 	buf := make([]byte, len(globFileMagic))
 	_, err := io.ReadFull(r, buf)
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-		return nil, errBadMagic
+		return nil, ErrBadMagic
 	} else if err != nil {
 		return nil, fmt.Errorf("failed to read glob file magic: %w", err)
 	} else if string(buf) != globFileMagic {
-		return nil, errBadMagic
+		return nil, ErrBadMagic
 	}
 
-	d := &globFileDecoder{r: r}
+	d := &GlobFileDecoder{r: r}
 	n, err := d.readVarint()
 	if err != nil {
 		return nil, err
@@ -151,17 +151,17 @@ func newGlobFileDecoder(r *bufio.Reader) (*globFileDecoder, error) {
 	return d, nil
 }
 
-func (d *globFileDecoder) readVarint() (int, error) {
+func (d *GlobFileDecoder) readVarint() (int, error) {
 	n, err := binary.ReadVarint(d.r)
 	return int(n), err
 }
 
-func (d *globFileDecoder) readBool() (bool, error) {
+func (d *GlobFileDecoder) readBool() (bool, error) {
 	x, err := d.readVarint()
 	return x == 1, err
 }
 
-func (d *globFileDecoder) readString() (string, error) {
+func (d *GlobFileDecoder) readString() (string, error) {
 	n, err := d.readVarint()
 	if err != nil {
 		return "", err
@@ -174,7 +174,7 @@ func (d *globFileDecoder) readString() (string, error) {
 	return unsafe.String(unsafe.SliceData(b), len(b)), nil
 }
 
-func (d *globFileDecoder) readStringList() ([]string, error) {
+func (d *GlobFileDecoder) readStringList() ([]string, error) {
 	n, err := d.readVarint()
 	if err != nil {
 		return nil, err
@@ -194,11 +194,11 @@ func (d *globFileDecoder) readStringList() ([]string, error) {
 	return list, nil
 }
 
-func (d *globFileDecoder) more() bool {
+func (d *GlobFileDecoder) More() bool {
 	return d.n > 0
 }
 
-func (d *globFileDecoder) decode() (GlobResult, error) {
+func (d *GlobFileDecoder) Decode() (GlobResult, error) {
 	var glob GlobResult
 	var err error
 	d.n -= 1
@@ -237,12 +237,12 @@ func (d *globFileDecoder) decode() (GlobResult, error) {
 	return glob, err
 }
 
-func (d *globFileDecoder) iter() (iter.Seq[GlobResult], func() error) {
+func (d *GlobFileDecoder) Iter() (iter.Seq[GlobResult], func() error) {
 	var err error
 	return func(yield func(GlobResult) bool) {
-			for d.more() {
+			for d.More() {
 				var glob GlobResult
-				glob, err = d.decode()
+				glob, err = d.Decode()
 				if err != nil {
 					return
 				}
@@ -330,9 +330,9 @@ func checkIfGlobChanged(fs FileSystem, cachedGlob GlobResult, globsTimeMicros in
 // rerunning analysis.  If a modified glob is found an error is also returned that contains
 // a helpful message to print to the console.
 func CheckForChangedGlobs(fs FileSystem, r io.Reader, globsTimeMicros int64) (bool, error) {
-	globsFileDecoder, err := newGlobFileDecoder(bufio.NewReaderSize(r, 16*1024*1024))
+	globsFileDecoder, err := NewGlobFileDecoder(bufio.NewReaderSize(r, 16*1024*1024))
 	if err != nil {
-		if errors.Is(err, errBadMagic) {
+		if errors.Is(err, ErrBadMagic) {
 			return true, fmt.Errorf("glob cache version is out of date")
 		}
 		return true, fmt.Errorf("failed to create glob file decoder: %w", err)
@@ -366,7 +366,7 @@ func CheckForChangedGlobs(fs FileSystem, r io.Reader, globsTimeMicros int64) (bo
 		})
 	}
 
-	globsFileIter, errFromDecoder := globsFileDecoder.iter()
+	globsFileIter, errFromDecoder := globsFileDecoder.Iter()
 	for globs := range globsFileIter {
 		globsChan <- globs
 	}
@@ -393,9 +393,9 @@ type RestoredGlobsMetrics struct {
 // RestoreGlobsFromCache returns a list of globs loaded from the glob cache whose dependencies are unchanged.
 func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([]GlobResult, RestoredGlobsMetrics, error) {
 	metrics := RestoredGlobsMetrics{}
-	globsFileDecoder, err := newGlobFileDecoder(bufio.NewReaderSize(r, 16*1024*1024))
+	globsFileDecoder, err := NewGlobFileDecoder(bufio.NewReaderSize(r, 16*1024*1024))
 	if err != nil {
-		if errors.Is(err, errBadMagic) {
+		if errors.Is(err, ErrBadMagic) {
 			return nil, metrics, nil
 		}
 		return nil, metrics, fmt.Errorf("failed to create glob file decoder: %w", err)
@@ -447,7 +447,7 @@ func RestoreGlobsFromCache(fs FileSystem, r io.Reader, globsTimeMicros int64) ([
 		}
 	}()
 
-	globsFileIter, errFromDecoder := globsFileDecoder.iter()
+	globsFileIter, errFromDecoder := globsFileDecoder.Iter()
 	for globs := range globsFileIter {
 		metrics.CachedGlobs++
 		cachedGlobsChan <- globs
