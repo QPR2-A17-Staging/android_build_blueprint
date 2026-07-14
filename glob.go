@@ -86,8 +86,18 @@ func (c *Context) WriteGlobFile(finalOutFile string, startTime time.Time) error 
 		globKeys = append(globKeys, key)
 		return true
 	})
+	compareBool := func(a, b bool) int {
+		if a == b {
+			return 0
+		}
+		if a {
+			return 1
+		}
+		return -1
+	}
 	slices.SortFunc(globKeys, func(a, b globKey) int {
-		return cmp.Or(cmp.Compare(a.pattern, b.pattern), cmp.Compare(a.excludes, b.excludes))
+		return cmp.Or(cmp.Compare(a.pattern, b.pattern), cmp.Compare(a.excludes, b.excludes),
+			compareBool(a.follow, b.follow), compareBool(a.filterDanglingSymlinks, b.filterDanglingSymlinks))
 	})
 	globs := make([]pathtools.GlobResult, 0, len(globKeys))
 	for _, key := range globKeys {
