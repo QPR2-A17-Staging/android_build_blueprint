@@ -9,6 +9,7 @@ bootstrap_go_package {
         "sort.go",
     ],
     testSrcs: [
+        "ast_test.go",
         "modify_test.go",
         "parser_test.go",
         "printer_test.go",

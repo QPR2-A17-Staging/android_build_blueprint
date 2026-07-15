@@ -17,6 +17,7 @@ package parser
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"text/scanner"
@@ -634,6 +635,7 @@ func (x *List) Type() Type { return ListType }
 type String struct {
 	LiteralPos scanner.Position
 	Value      string
+	RawString  bool
 	Deleted    bool
 }
 
@@ -671,7 +673,13 @@ func (x *String) MarkReferencedVariables(scope *Scope) {
 }
 
 func (x *String) String() string {
-	return fmt.Sprintf("%q@%s", x.Value, x.LiteralPos)
+	s := x.Value
+	if x.RawString {
+		s = "`" + s + "`"
+	} else {
+		s = strconv.Quote(s)
+	}
+	return fmt.Sprintf("%s@%s", s, x.LiteralPos)
 }
 
 func (x *String) Type() Type {
