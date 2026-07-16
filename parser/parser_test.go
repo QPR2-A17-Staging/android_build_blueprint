@@ -168,22 +168,27 @@ var validParseTestCases = []struct {
 									&String{
 										LiteralPos: mkpos(20, 3, 12),
 										Value:      "asdf",
+										RawString:  false,
 									},
 									&String{
 										LiteralPos: mkpos(28, 3, 20),
 										Value:      "jkl;",
+										RawString:  false,
 									},
 									&String{
 										LiteralPos: mkpos(36, 3, 28),
 										Value:      "qwert",
+										RawString:  false,
 									},
 									&String{
 										LiteralPos: mkpos(49, 4, 5),
 										Value:      "uiop",
+										RawString:  false,
 									},
 									&String{
 										LiteralPos: mkpos(57, 4, 13),
 										Value:      "bnm,\n",
+										RawString:  true,
 									},
 								},
 							},

@@ -47,14 +47,14 @@ foo {
 		input: `
 			foo {
 				stuff: ["asdf", "jkl;", "qwert",
-					"uiop", "bnm,"]
+					"uiop", ` + "`bnm,`" + `]
 			}
 			`,
 		output: `
 foo {
     stuff: [
         "asdf",
-        "bnm,",
+        ` + "`bnm,`" + `,
         "jkl;",
         "qwert",
         "uiop",
@@ -782,6 +782,27 @@ foo {
 		output: `
 foo {
     stuff: "a" + "foo",
+}
+`,
+	},
+	{
+		name: "select with raw strings",
+		input: `
+foo {
+    stuff: select(soong_config_variable(` + "`my_namespace`" + `, "my_variable"), {
+        "a": "a2",
+        ` + "`b`" + `: "b2",
+        default: "c2",
+    }),
+}
+`,
+		output: `
+foo {
+    stuff: select(soong_config_variable(` + "`my_namespace`" + `, "my_variable"), {
+        "a": "a2",
+        ` + "`b`" + `: "b2",
+        default: "c2",
+    }),
 }
 `,
 	},

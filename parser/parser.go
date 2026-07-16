@@ -374,7 +374,7 @@ func (p *parser) parseValue() (value Expression) {
 	case '-', scanner.Int: // Integer might have '-' sign ahead ('+' is only treated as operator now)
 		return p.parseIntValue()
 	case scanner.String, scanner.RawString:
-		return p.parseStringValue()
+		return p.parseStringValue(p.tok == scanner.RawString)
 	case '[':
 		return p.parseListValue()
 	case '{':
@@ -449,7 +449,7 @@ func (p *parser) parseSelect() Expression {
 		}
 
 		for p.tok != ')' {
-			if s := p.parseStringValue(); s != nil {
+			if s := p.parseStringValue(p.tok == scanner.RawString); s != nil {
 				condition.Args = append(condition.Args, *s)
 			} else {
 				return nil
@@ -561,8 +561,8 @@ func (p *parser) parseSelect() Expression {
 				return result
 			}
 			p.errorf("Expected a string, int, true, false, or default, got %s", p.scanner.TokenText())
-		case scanner.String:
-			if s := p.parseStringValue(); s != nil {
+		case scanner.String, scanner.RawString:
+			if s := p.parseStringValue(p.tok == scanner.RawString); s != nil {
 				if strings.HasPrefix(s.Value, "__soong") {
 					p.errorf("select branch patterns starting with __soong are reserved for internal use")
 					return result
@@ -713,7 +713,7 @@ func (p *parser) parseSelect() Expression {
 	return result
 }
 
-func (p *parser) parseStringValue() *String {
+func (p *parser) parseStringValue(rawString bool) *String {
 	str, err := strconv.Unquote(p.scanner.TokenText())
 	if err != nil {
 		p.errorf("couldn't parse string: %s", err)
@@ -723,6 +723,7 @@ func (p *parser) parseStringValue() *String {
 	value := &String{
 		LiteralPos: p.scanner.Position,
 		Value:      str,
+		RawString:  rawString,
 	}
 	p.accept(p.tok)
 	return value
