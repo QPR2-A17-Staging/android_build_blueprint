@@ -32,6 +32,18 @@ func CloneProperties(structValue reflect.Value) reflect.Value {
 	return result
 }
 
+// PropertyCopier is an optional interface that property structs can implement to bypass
+// reflection overhead in CopyProperties.
+//
+// Motivation: Variant creation in large build systems like Soong invokes CopyProperties
+// over ~120,000 times per build. Reflective field-by-field copying incurs significant CPU
+// and memory allocation overhead. Structs that implement CopyFrom(src) perform direct
+// typed assignments (*dst = *src) and selective slice cloning, yielding significant savings
+// in heap usage and overall CPU runtime.
+type PropertyCopier interface {
+	CopyFrom(src interface{}) bool
+}
+
 // CopyProperties takes destination and source reflect.Values of a pointer to structs and returns
 // copies each field from the source into the destination.  It recursively copies struct pointers
 // and interfaces that contain struct pointers.
@@ -41,6 +53,11 @@ func CopyProperties(dstValue, srcValue reflect.Value) {
 	}
 	if !isStructPtr(srcValue.Type()) {
 		panic(fmt.Errorf("CopyProperties expected srcValue *struct, got %s", srcValue.Type()))
+	}
+	if c, ok := dstValue.Interface().(PropertyCopier); ok {
+		if c.CopyFrom(srcValue.Interface()) {
+			return
+		}
 	}
 	copyProperties(dstValue.Elem(), srcValue.Elem())
 }

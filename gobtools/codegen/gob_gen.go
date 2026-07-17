@@ -64,6 +64,7 @@ import (
 var verify = flag.Bool("verify", false, "verify existing outputs")
 
 const genGobAnnotation = "@auto-generate: gob"
+const genCopyFromAnnotation = "@auto-generate: copyfrom"
 const blueprintPkgPrefix = "github.com/google/blueprint"
 const blueprintPkgPath = "build/blueprint"
 const soongPkgPrefix = "android/soong"
@@ -139,6 +140,12 @@ func main() {
 	var outputFile string
 	var err error
 	for _, s := range sources {
+		// Skip previously generated code files (*_enc.go) so that running gob_gen on all
+		// files in a directory (e.g., via `go generate` or wildcard `*.go`) does not process
+		// its own output as input source code.
+		if strings.HasSuffix(s, "_enc.go") {
+			continue
+		}
 		out, outputFile, err = g.generate(s, out, *verify)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to generate output for %s: %s\n", s, err)
@@ -258,6 +265,11 @@ func mergeSections(origContent []byte, newContent string) []byte {
 	// Write sorted imports
 	if len(allImportsSet) > 0 {
 		var allImports []string
+		// Only import "slices" if slices.Clone was actually emitted in the generated code,
+		// preventing "imported and not used" Go compiler errors when generated structs contain no slice fields.
+		if !strings.Contains(combinedContent, "slices.") {
+			delete(allImportsSet, `"slices"`)
+		}
 		for imp := range allImportsSet {
 			allImports = append(allImports, imp)
 		}
@@ -407,6 +419,18 @@ func (g *gobGen) generateRegistry(structDecl *ast.TypeSpec, codeBody *strings.Bu
 	g.imports[gobtoolsImport] = true
 }
 
+func (g *gobGen) generateCopyFrom(pkgName, structName string, codeBody *strings.Builder) error {
+	typeRef := typeReference{curPackage: pkgName == g.curPackage, pkgName: pkgName, typeName: structName}
+	t := g.findType(typeRef)
+	if t == Struct {
+		ts := g.pkgStructs[typeRef.pkgName][typeRef.typeName]
+		if structType, ok := ts.Type.(*ast.StructType); ok {
+			return g.generateCopyFromForStruct(codeBody, pkgName, structName, structType)
+		}
+	}
+	return nil
+}
+
 func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, string, error) {
 	node, err := parseFile(source) // Find the file containing the struct
 	if err != nil {
@@ -437,15 +461,23 @@ func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, str
 	for _, structDecl := range structDecls {
 		g.fieldId = 0
 		codeBody := &strings.Builder{}
-		g.generateEncode(g.curPackage, structDecl, codeBody)
-		codeBody.WriteString("\n")
-		g.fieldId = 0
-		g.generateHash(g.curPackage, structDecl, codeBody)
-		codeBody.WriteString("\n")
-		g.fieldId = 0
-		g.generateDecode(g.curPackage, structDecl, codeBody)
+		if hasAnnotation(node, structDecl, genGobAnnotation) {
+			g.generateEncode(g.curPackage, structDecl, codeBody)
+			codeBody.WriteString("\n")
+			g.fieldId = 0
+			g.generateHash(g.curPackage, structDecl, codeBody)
+			codeBody.WriteString("\n")
+			g.fieldId = 0
+			g.generateDecode(g.curPackage, structDecl, codeBody)
+			codeBody.WriteString("\n")
+			g.generateRegistry(structDecl, codeBody, initCodeBody)
+		}
+		if hasAnnotation(node, structDecl, genCopyFromAnnotation) {
+			if err := g.generateCopyFrom(g.curPackage, structDecl.Name.Name, codeBody); err != nil {
+				return nil, "", err
+			}
+		}
 		codeBodies = append(codeBodies, codeBody)
-		g.generateRegistry(structDecl, codeBody, initCodeBody)
 	}
 
 	outputFile := filepath.Join(filepath.Dir(source), g.curPackage+"_enc.go")

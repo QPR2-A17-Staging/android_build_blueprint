@@ -100,3 +100,28 @@ func (e *configurableEvalutorForTesting) PropertyErrorf(property, fmtString stri
 }
 
 var _ ConfigurableEvaluator = (*configurableEvalutorForTesting)(nil)
+
+func TestConfigurableClone(t *testing.T) {
+	// Empty/nil configurable fast-path clone
+	var empty Configurable[string]
+	clonedEmpty := empty.Clone()
+	if clonedEmpty.inner != nil || clonedEmpty.postProcessors != nil {
+		t.Errorf("Expected cloned empty Configurable to have nil inner/postProcessors")
+	}
+
+	// Non-empty configurable clone
+	prop := NewConfigurable[string](nil, nil)
+	prop.AppendSimpleValue("test_val")
+	clonedProp := prop.Clone()
+
+	eval := &configurableEvalutorForTesting{}
+	optOriginal := prop.Get(eval)
+	if val := optOriginal.Get(); val != "test_val" {
+		t.Fatalf("Expected original prop value to be test_val, got %v", val)
+	}
+	optCloned := clonedProp.Get(eval)
+	if val := optCloned.Get(); val != "test_val" {
+		t.Fatalf("Expected cloned prop value to be test_val, got %v", val)
+	}
+}
+
