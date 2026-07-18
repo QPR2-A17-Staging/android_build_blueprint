@@ -1171,7 +1171,10 @@ func (c *singleConfigurable[T]) toExpression() (*parser.Select, error) {
 	return result, nil
 }
 
-func (c Configurable[T]) clone() any {
+func (c Configurable[T]) Clone() Configurable[T] {
+	if c.inner == nil && c.postProcessors == nil {
+		return c
+	}
 	var newPostProcessors *[][]postProcessor[T]
 	if c.postProcessors != nil {
 		x := appendPostprocessors(*c.postProcessors, nil, 0)
@@ -1184,8 +1187,8 @@ func (c Configurable[T]) clone() any {
 	}
 }
 
-func (c Configurable[T]) Clone() Configurable[T] {
-	return c.clone().(Configurable[T])
+func (c Configurable[T]) clone() any {
+	return c.Clone()
 }
 
 func (c *configurableInner[T]) clone() *configurableInner[T] {
