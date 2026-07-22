@@ -214,11 +214,6 @@ type SingletonContext interface {
 	// This is restricted to modules listed in toolDependencies of the singleton, plus
 	// any mandatory analyis targets.
 	GetModuleProxy(moduleName string, variant []Variation) ModuleProxy
-
-	// AddToolDependencies registers dependencies on module names. These dependencies are only used
-	// to ensure the modules are active during partial analysis, and do not create a formal build-time
-	// edge in Ninja.
-	AddToolDependencies(tools ...string)
 }
 
 type SingletonProxy struct {
@@ -586,8 +581,4 @@ func (s *singletonContext) GetModuleProxy(moduleName string, variant []Variation
 		return ModuleProxy{nil}
 	}
 	return ModuleProxy{s.context.getModule(moduleName, variant)}
-}
-
-func (s *singletonContext) AddToolDependencies(tools ...string) {
-	s.singleton.toolDeps = append(s.singleton.toolDeps, tools...)
 }
