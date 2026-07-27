@@ -249,7 +249,7 @@ func joinWithPrefix(list []string, prefix string) string {
 
 func moduleByName(ctx *blueprint.Context, name string) blueprint.ModuleProxy {
 	var ret blueprint.ModuleProxy
-	ctx.VisitAllModulesProxies(func(module blueprint.ModuleProxy) {
+	ctx.VisitAllModuleProxies(func(module blueprint.ModuleProxy) {
 		if ctx.ModuleName(module) == name {
 			ret = module
 		}
