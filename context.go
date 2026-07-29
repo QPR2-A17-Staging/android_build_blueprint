@@ -556,11 +556,14 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 		logicModule:              newlogicmodule,
 		properties:               newproperties,
 		factory:                  group.coreModuleInfo.factory,
+		typeName:                 group.coreModuleInfo.typeName,
 		group:                    group,
 		createdOnDemand:          true,
 		requestedOnDemandVariant: onDemandVariants,
 		relBlueprintsFile:        group.coreModuleInfo.relBlueprintsFile,
 		pos:                      group.coreModuleInfo.pos,
+		propertyPos:              group.coreModuleInfo.propertyPos,
+		createdBy:                group.coreModuleInfo.createdBy,
 	}
 	newmodule.createdOnDemandReplaceWith = newmodule
 	newlogicmodule.setInfo(newmodule)
