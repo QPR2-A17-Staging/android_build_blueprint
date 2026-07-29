@@ -1014,14 +1014,15 @@ func (m *baseModuleContext) CaptureModuleForTests() bool {
 
 type mutatorContext struct {
 	baseModuleContext
-	mutator          *mutatorInfo
-	reverseDeps      []reverseDep
-	rename           []rename
-	replace          []replace
-	newVariations    moduleList    // new variants of existing modules
-	newModules       []*moduleInfo // brand new modules
-	defaultVariation *string
-	pauseFunc        pauseFunc
+	mutator                     *mutatorInfo
+	reverseDeps                 []reverseDep
+	rename                      []rename
+	replace                     []replace
+	newVariations               moduleList    // new variants of existing modules
+	newModules                  []*moduleInfo // brand new modules
+	defaultVariation            *string
+	pauseFunc                   pauseFunc
+	newMandatoryAnalysisTargets []string
 }
 
 type BottomUpMutatorContext interface {
@@ -1101,6 +1102,14 @@ type BottomUpMutatorContext interface {
 	// the specified property structs to it as if the properties were set in a blueprint file.  May only
 	// be called by mutators that were marked with UsesCreateModule during registration.
 	CreateModule(ModuleFactory, string, ...interface{}) Module
+
+	// AppendMandatoryAnalysisTargets can be used to append the list of modules
+	// that will be included in partial analysis.
+	// These mandatory modules will be included in partial analysis alongside the
+	// user-requested partial analysis modules.
+	// Usage is only allowed in mutators before the pre-partial marker.
+	// This should be a noop in full analysis.
+	AppendMandatoryAnalysisTargets(targets []string)
 }
 
 // A Mutator function is called for each Module, and can modify properties on the modules.
@@ -1414,6 +1423,20 @@ func (mctx *mutatorContext) pause(dep *moduleInfo) bool {
 		return true
 	}
 	return false
+}
+
+// AppendMandatoryAnalysisTargets can be used to append the list of modules
+// that will be included in partial analysis.
+// These mandatory modules will be included in partial analysis alongside the
+// user-requested partial analysis modules.
+// Usage is only allowed in mutators before the pre-partial marker.
+// This should be a noop in full analysis.
+func (mctx *mutatorContext) AppendMandatoryAnalysisTargets(targets []string) {
+	partialMarkerMutator := mctx.context.mutatorInfo[mctx.context.mutatorIndexAfterLastCreateModule]
+	if mctx.context.mutatorFinishedForModule(partialMarkerMutator, mctx.module) {
+		panic("Adding mandatory analysis targets not allowed after partial marker mutator")
+	}
+	mctx.newMandatoryAnalysisTargets = append(mctx.newMandatoryAnalysisTargets, targets...)
 }
 
 // SimpleName is an embeddable object to implement the ModuleContext.Name method using a property

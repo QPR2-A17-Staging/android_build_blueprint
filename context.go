@@ -1182,6 +1182,12 @@ func (c *Context) SetMandatoryAnalysisTargets(targets []string) {
 	c.mandatoryAnalysisTargets = targets
 }
 
+// AppendMandatoryAnalysisTargets can be used to append the list of modules
+// that will be included in partial analysis.
+func (c *Context) AppendMandatoryAnalysisTargets(targets []string) {
+	c.mandatoryAnalysisTargets = append(c.mandatoryAnalysisTargets, targets...)
+}
+
 func (c *Context) GetPartialAnalysisTargets() []string {
 	return c.partialAnalysisTargets
 }
@@ -3890,13 +3896,14 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	direction mutatorDirection) (deps []string, errs []error) {
 
 	type globalStateChange struct {
-		reverse             []reverseDep
-		rename              []rename
-		replace             []replace
-		newModules          []*moduleInfo
-		onDemandModules     []*moduleInfo
-		onDemandReverseDeps []reverseDep
-		deps                []string
+		reverse                     []reverseDep
+		rename                      []rename
+		replace                     []replace
+		newModules                  []*moduleInfo
+		onDemandModules             []*moduleInfo
+		onDemandReverseDeps         []reverseDep
+		deps                        []string
+		newMandatoryAnalysisTargets []string
 	}
 
 	type createdOnDemandStateChange struct {
@@ -3910,6 +3917,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 	var replace []replace
 	var newModules []*moduleInfo
 	var onDemandModules []*moduleInfo
+	var newMandatoryAnalysisTargets []string
 
 	errsCh := make(chan []error)
 	globalStateCh := make(chan globalStateChange)
@@ -3994,14 +4002,21 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			errsCh <- mctx.errs
 			hasErrors = true
 		} else {
-			if len(mctx.reverseDeps) > 0 || len(mctx.replace) > 0 || len(mctx.rename) > 0 || len(mctx.newModules) > 0 || len(mctx.ninjaFileDeps) > 0 || len(mctx.module.newOnDemandReverseDeps) > 0 {
+			if len(mctx.reverseDeps) > 0 ||
+				len(mctx.replace) > 0 ||
+				len(mctx.rename) > 0 ||
+				len(mctx.newModules) > 0 ||
+				len(mctx.ninjaFileDeps) > 0 ||
+				len(mctx.module.newOnDemandReverseDeps) > 0 ||
+				len(mctx.newMandatoryAnalysisTargets) > 0 {
 				globalStateCh <- globalStateChange{
-					reverse:             mctx.reverseDeps,
-					replace:             mctx.replace,
-					rename:              mctx.rename,
-					newModules:          mctx.newModules,
-					deps:                mctx.ninjaFileDeps,
-					onDemandReverseDeps: module.newOnDemandReverseDeps,
+					reverse:                     mctx.reverseDeps,
+					replace:                     mctx.replace,
+					rename:                      mctx.rename,
+					newModules:                  mctx.newModules,
+					deps:                        mctx.ninjaFileDeps,
+					onDemandReverseDeps:         module.newOnDemandReverseDeps,
+					newMandatoryAnalysisTargets: mctx.newMandatoryAnalysisTargets,
 				}
 			}
 		}
@@ -4045,6 +4060,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 				newModules = append(newModules, globalStateChange.newModules...)
 				onDemandModules = append(onDemandModules, globalStateChange.onDemandModules...)
 				deps = append(deps, globalStateChange.deps...)
+				newMandatoryAnalysisTargets = append(newMandatoryAnalysisTargets, globalStateChange.newMandatoryAnalysisTargets...)
 			case createdOnDemandStateChange := <-createdOnDemandStateCh:
 				var variantSb strings.Builder
 				mod := createdOnDemandStateChange.module
@@ -4133,6 +4149,8 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 			dep.module.reverseDeps = append(dep.module.reverseDeps, module)
 		}
 	}
+
+	c.AppendMandatoryAnalysisTargets(newMandatoryAnalysisTargets)
 
 	// Set forward/reverseDeps of on-demand variants.
 	// Sort the deps to ensure deterministic orderding.
