@@ -19,7 +19,7 @@ func (t *testConfig) HostToolDir() string {
 }
 
 func (t *testConfig) SoongOutDir() string {
-	panic("implement me")
+	return filepath.Join(t.outDir, "soong")
 }
 
 func (t *testConfig) OutDir() string {
@@ -143,14 +143,12 @@ func TestBootstrap(t *testing.T) {
 	})
 	assertModule(t, ctx, config, expectedModuleInfo{
 		name:               "b",
-		incDirs:            []string{"a/pkg"},
-		compileDeps:        []string{"a/pkg/a.a"},
+		compileDeps:        []string{"a"},
 		testValidationDeps: []string{"a/test/test.passed"},
 	})
 	assertModule(t, ctx, config, expectedModuleInfo{
 		name:        "c",
-		incDirs:     []string{"a/pkg"},
-		compileDeps: []string{"a/pkg/a.a"},
+		compileDeps: []string{"a"},
 		// c has no tests so validation dependencies on dependency tests is via
 		// the test.dependencies output
 		testDependenciesValidationDeps: []string{"a/test/test.passed"},
@@ -160,19 +158,16 @@ func TestBootstrap(t *testing.T) {
 	})
 	assertModule(t, ctx, config, expectedModuleInfo{
 		name:               "e",
-		incDirs:            []string{"d/pkg"},
-		compileDeps:        []string{"d/pkg/d.a"},
+		compileDeps:        []string{"d"},
 		testValidationDeps: []string{"d/test/test.passed"},
 	})
 	assertModule(t, ctx, config, expectedModuleInfo{
 		name: "bin",
-		// incDirs and compileDeps should only include direct dependencies so that an explicit
+		// compileDeps should only include direct dependencies so that an explicit
 		// import in a go source file of a transitive dependency fails.
-		incDirs:     []string{"b/pkg", "c/pkg", "d/pkg", "e/pkg"},
-		compileDeps: []string{"b/pkg/b.a", "c/pkg/c.a", "d/pkg/d.a", "e/pkg/e.a"},
-		// linkDirs and linkDeps should include all transitive dependencies.
-		linkDirs: []string{"a/pkg", "d/pkg", "b/pkg", "c/pkg", "e/pkg"},
-		linkDeps: []string{"a/pkg/a.a", "d/pkg/d.a", "b/pkg/b.a", "c/pkg/c.a", "e/pkg/e.a"},
+		compileDeps: []string{"b", "c", "d", "e"},
+		// linkDeps should include all transitive dependencies.
+		linkDeps: []string{"a", "d", "b", "c", "e"},
 		// test validation deps contains only the direct deps because the test rule of the direct
 		// deps depends on the test rules of the transitive deps.
 		testValidationDeps: []string{"b/test/test.passed", "c/test/test.dependencies",
@@ -183,9 +178,7 @@ func TestBootstrap(t *testing.T) {
 
 type expectedModuleInfo struct {
 	name                           string
-	incDirs                        []string
 	compileDeps                    []string
-	linkDirs                       []string
 	linkDeps                       []string
 	testValidationDeps             []string
 	testDependenciesValidationDeps []string
@@ -203,21 +196,48 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 
 	install := buildParamsForOutput(ctx, m, filepath.Join(config.HostToolDir(), expected.name))
 
-	if g, w := compile.Args["incFlags"], joinWithPrefix(expected.incDirs, "-I "+goDir+"/"); g != w {
-		t.Errorf("expected %s incFlags %q, got %q", expected.name, w, g)
+	var wCompileDeps []string
+	for _, dep := range expected.compileDeps {
+		wCompileDeps = append(wCompileDeps, filepath.Join(goDir, dep, "pkg", dep+".a"))
 	}
-
-	if g, w := compile.Implicits, append(pathtools.PrefixPaths(expected.compileDeps, goDir), "go_toolchain"); !slices.Equal(g, w) {
-		t.Errorf("expected %s compile deps %q, got %q", expected.name, w, g)
-	}
-
-	if g, w := link.Args["libDirFlags"], joinWithPrefix(expected.linkDirs, "-L "+goDir+"/"); g != w {
-		t.Errorf("expected %s link flags %q, got %q", expected.name, w, g)
+	wCompileDeps = append(wCompileDeps, "stdlibImportcfgDeps", filepath.Join(goDir, expected.name, "pkg", expected.name+".a.importcfg"))
+	if g := compile.Implicits; !slices.Equal(g, wCompileDeps) {
+		t.Errorf("expected %s compile deps %q, got %q", expected.name, wCompileDeps, g)
 	}
 
 	if link.Rule != nil {
-		if g, w := link.Implicits, append(pathtools.PrefixPaths(expected.linkDeps, goDir), "go_toolchain"); !slices.Equal(g, w) {
-			t.Errorf("expected %s link deps %q, got %q", expected.name, w, g)
+		var wLinkDeps []string
+		for _, dep := range expected.linkDeps {
+			wLinkDeps = append(wLinkDeps, filepath.Join(goDir, dep, "pkg", dep+".a"))
+		}
+		wLinkDeps = append(wLinkDeps, "stdlibImportcfgDeps", filepath.Join(goDir, expected.name, "pkg", expected.name+".importcfg"))
+		if g := link.Implicits; !slices.Equal(g, wLinkDeps) {
+			t.Errorf("expected %s link deps %q, got %q", expected.name, wLinkDeps, g)
+		}
+	}
+
+	// Verify importcfg content
+	if len(expected.compileDeps) > 0 {
+		importcfgFile := filepath.Join(goDir, expected.name, "pkg", expected.name+".a.importcfg")
+		importcfgParams := buildParamsForOutput(ctx, m, importcfgFile+".without_stdlib")
+		content := importcfgParams.Args["content"]
+		for _, pkgName := range expected.compileDeps {
+			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(goDir, pkgName, "pkg", pkgName+".a")
+			if !strings.Contains(content, expectedLine) {
+				t.Errorf("expected %s importcfg to contain %q, got %q", expected.name, expectedLine, content)
+			}
+		}
+	}
+
+	if link.Rule != nil && len(expected.linkDeps) > 0 {
+		importcfgFile := filepath.Join(goDir, expected.name, "pkg", expected.name+".importcfg")
+		importcfgParams := buildParamsForOutput(ctx, m, importcfgFile+".without_stdlib")
+		content := importcfgParams.Args["content"]
+		for _, pkgName := range expected.linkDeps {
+			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(goDir, pkgName, "pkg", pkgName+".a")
+			if !strings.Contains(content, expectedLine) {
+				t.Errorf("expected %s link importcfg to contain %q, got %q", expected.name, expectedLine, content)
+			}
 		}
 	}
 
@@ -233,18 +253,6 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 		t.Errorf("expected %s install validation deps %q, got %q", expected.name, w, g)
 	}
 
-}
-
-func joinWithPrefix(list []string, prefix string) string {
-	sb := strings.Builder{}
-	for i, s := range list {
-		if i != 0 {
-			sb.WriteByte(' ')
-		}
-		sb.WriteString(prefix)
-		sb.WriteString(s)
-	}
-	return sb.String()
 }
 
 func moduleByName(ctx *blueprint.Context, name string) blueprint.ModuleProxy {
