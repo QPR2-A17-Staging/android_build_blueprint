@@ -5266,7 +5266,7 @@ func (c *Context) VisitAllModulesIf(pred func(Module) bool, visit func(Module)) 
 	})
 }
 
-func (c *Context) VisitAllModulesProxies(visit func(ModuleProxy)) {
+func (c *Context) VisitAllModuleProxies(visit func(ModuleProxy)) {
 	var visitingModule *moduleInfo
 	defer func() {
 		if r := recover(); r != nil {

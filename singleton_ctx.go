@@ -401,7 +401,7 @@ func (s *singletonContext) VisitAllModulesOrProxies(visit func(ModuleOrProxy)) {
 }
 
 func (s *singletonContext) VisitAllModuleProxies(visit func(proxy ModuleProxy)) {
-	s.context.VisitAllModulesProxies(visit)
+	s.context.VisitAllModuleProxies(visit)
 }
 
 func (s *singletonContext) VisitAllModulesIf(pred func(Module) bool,
