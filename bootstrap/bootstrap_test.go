@@ -188,19 +188,19 @@ type expectedModuleInfo struct {
 func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expected expectedModuleInfo) {
 	t.Helper()
 	m := moduleByName(ctx, expected.name)
-	goDir := filepath.Join(config.HostToolDir(), "go")
-	compile := buildParamsForOutput(ctx, m, filepath.Join(goDir, expected.name, "pkg", expected.name+".a"))
-	link := buildParamsForOutput(ctx, m, filepath.Join(goDir, expected.name, "pkg", expected.name))
-	test := buildParamsForOutput(ctx, m, filepath.Join(goDir, expected.name, "test", "test.passed"))
-	testDependencies := buildParamsForOutput(ctx, m, filepath.Join(goDir, expected.name, "test", "test.dependencies"))
+	intermediatesDir := filepath.Join(config.SoongOutDir(), ".intermediates")
+	compile := buildParamsForOutput(ctx, m, filepath.Join(intermediatesDir, expected.name, expected.name+".a"))
+	link := buildParamsForOutput(ctx, m, filepath.Join(intermediatesDir, expected.name, expected.name))
+	test := buildParamsForOutput(ctx, m, filepath.Join(intermediatesDir, expected.name, "test", "test.passed"))
+	testDependencies := buildParamsForOutput(ctx, m, filepath.Join(intermediatesDir, expected.name, "test", "test.dependencies"))
 
 	install := buildParamsForOutput(ctx, m, filepath.Join(config.HostToolDir(), expected.name))
 
 	var wCompileDeps []string
 	for _, dep := range expected.compileDeps {
-		wCompileDeps = append(wCompileDeps, filepath.Join(goDir, dep, "pkg", dep+".a"))
+		wCompileDeps = append(wCompileDeps, filepath.Join(intermediatesDir, dep, dep+".a"))
 	}
-	wCompileDeps = append(wCompileDeps, "stdlibImportcfgDeps", filepath.Join(goDir, expected.name, "pkg", expected.name+".a.importcfg"))
+	wCompileDeps = append(wCompileDeps, "stdlibImportcfgDeps", filepath.Join(intermediatesDir, expected.name, expected.name+".a.importcfg"))
 	if g := compile.Implicits; !slices.Equal(g, wCompileDeps) {
 		t.Errorf("expected %s compile deps %q, got %q", expected.name, wCompileDeps, g)
 	}
@@ -208,9 +208,9 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 	if link.Rule != nil {
 		var wLinkDeps []string
 		for _, dep := range expected.linkDeps {
-			wLinkDeps = append(wLinkDeps, filepath.Join(goDir, dep, "pkg", dep+".a"))
+			wLinkDeps = append(wLinkDeps, filepath.Join(intermediatesDir, dep, dep+".a"))
 		}
-		wLinkDeps = append(wLinkDeps, "stdlibImportcfgDeps", filepath.Join(goDir, expected.name, "pkg", expected.name+".importcfg"))
+		wLinkDeps = append(wLinkDeps, "stdlibImportcfgDeps", filepath.Join(intermediatesDir, expected.name, expected.name+".importcfg"))
 		if g := link.Implicits; !slices.Equal(g, wLinkDeps) {
 			t.Errorf("expected %s link deps %q, got %q", expected.name, wLinkDeps, g)
 		}
@@ -218,11 +218,11 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 
 	// Verify importcfg content
 	if len(expected.compileDeps) > 0 {
-		importcfgFile := filepath.Join(goDir, expected.name, "pkg", expected.name+".a.importcfg")
+		importcfgFile := filepath.Join(intermediatesDir, expected.name, expected.name+".a.importcfg")
 		importcfgParams := buildParamsForOutput(ctx, m, importcfgFile+".without_stdlib")
 		content := importcfgParams.Args["content"]
 		for _, pkgName := range expected.compileDeps {
-			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(goDir, pkgName, "pkg", pkgName+".a")
+			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(intermediatesDir, pkgName, pkgName+".a")
 			if !strings.Contains(content, expectedLine) {
 				t.Errorf("expected %s importcfg to contain %q, got %q", expected.name, expectedLine, content)
 			}
@@ -230,26 +230,26 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 	}
 
 	if link.Rule != nil && len(expected.linkDeps) > 0 {
-		importcfgFile := filepath.Join(goDir, expected.name, "pkg", expected.name+".importcfg")
+		importcfgFile := filepath.Join(intermediatesDir, expected.name, expected.name+".importcfg")
 		importcfgParams := buildParamsForOutput(ctx, m, importcfgFile+".without_stdlib")
 		content := importcfgParams.Args["content"]
 		for _, pkgName := range expected.linkDeps {
-			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(goDir, pkgName, "pkg", pkgName+".a")
+			expectedLine := "packagefile " + pkgName + "=" + filepath.Join(intermediatesDir, pkgName, pkgName+".a")
 			if !strings.Contains(content, expectedLine) {
 				t.Errorf("expected %s link importcfg to contain %q, got %q", expected.name, expectedLine, content)
 			}
 		}
 	}
 
-	if g, w := test.Validations, pathtools.PrefixPaths(expected.testValidationDeps, goDir); !slices.Equal(g, w) {
+	if g, w := test.Validations, pathtools.PrefixPaths(expected.testValidationDeps, intermediatesDir); !slices.Equal(g, w) {
 		t.Errorf("expected %s test validation deps %q, got %q", expected.name, w, g)
 	}
 
-	if g, w := testDependencies.Validations, pathtools.PrefixPaths(expected.testDependenciesValidationDeps, goDir); !slices.Equal(g, w) {
+	if g, w := testDependencies.Validations, pathtools.PrefixPaths(expected.testDependenciesValidationDeps, intermediatesDir); !slices.Equal(g, w) {
 		t.Errorf("expected %s test dependencies validation deps %q, got %q", expected.name, w, g)
 	}
 
-	if g, w := install.Validations, pathtools.PrefixPaths(expected.installValidationDeps, goDir); !slices.Equal(g, w) {
+	if g, w := install.Validations, pathtools.PrefixPaths(expected.installValidationDeps, intermediatesDir); !slices.Equal(g, w) {
 		t.Errorf("expected %s install validation deps %q, got %q", expected.name, w, g)
 	}
 
