@@ -620,8 +620,11 @@ func (d *baseModuleContext) storeCoreModuleInfo() {
 		properties:        newProperties,
 		directDeps:        slices.Clone(d.module.directDeps),
 		factory:           d.module.factory,
+		typeName:          d.module.typeName,
 		relBlueprintsFile: d.module.relBlueprintsFile,
 		pos:               d.module.pos,
+		propertyPos:       d.module.propertyPos,
+		createdBy:         d.module.createdBy,
 	}
 	d.module.group.coreModuleInfo = newModule
 }
