@@ -367,7 +367,6 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	var (
 		name       = ctx.ModuleName()
 		hasPlugins = false
-		pluginSrc  = ""
 		genSrcs    = []string{}
 	)
 
@@ -376,9 +375,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		return
 	}
 
-	pkgRoot := packageRoot(ctx)
-	archiveFile := filepath.Join(pkgRoot,
-		filepath.FromSlash(g.properties.PkgPath)+".a")
+	archiveFile := pathForModuleOut(ctx, name+".a")
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
@@ -386,26 +383,26 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		}
 	})
 	if hasPlugins {
-		pluginSrc = filepath.Join(moduleGenSrcDir(ctx), "plugin.go")
+		pluginSrc := pathForModuleOut(ctx, "plugin.go")
 		genSrcs = append(genSrcs, pluginSrc)
-	}
 
-	if hasPlugins && !buildGoPluginLoader(ctx, g.properties.PkgPath, pluginSrc) {
-		return
+		if !buildGoPluginLoader(ctx, g.properties.PkgPath, pluginSrc) {
+			return
+		}
 	}
 
 	var srcs, testSrcs []string
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		srcs = append(g.properties.Srcs, g.properties.Darwin.Srcs...)
 		testSrcs = append(g.properties.TestSrcs, g.properties.Darwin.TestSrcs...)
-	} else if runtime.GOOS == "linux" {
+	case "linux":
 		srcs = append(g.properties.Srcs, g.properties.Linux.Srcs...)
 		testSrcs = append(g.properties.TestSrcs, g.properties.Linux.TestSrcs...)
 	}
 
-	testArchiveFile := filepath.Join(testRoot(ctx),
-		filepath.FromSlash(g.properties.PkgPath)+".a")
-	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
+	testRoot := pathForModuleOut(ctx, "test")
+	testResultFile := buildGoTest(ctx, testRoot,
 		g.properties.PkgPath, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
 	// Don't build for test-only packages
@@ -419,7 +416,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 
 	directPackages, transitivePackages, depsSrcs := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, pkgRoot, g.properties.PkgPath, archiveFile,
+	buildGoPackage(ctx, g.properties.PkgPath, archiveFile,
 		srcs, genSrcs, g.properties.EmbedSrcs, directPackages, depsSrcs.ToList())
 
 	blueprint.SetProvider(ctx, PackageProvider, &PackageInfo{
@@ -465,7 +462,7 @@ func collectGoDeps(ctx blueprint.ModuleContext) (directPackages []GoPackageArchi
 func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string, transitiveSrcs []string, archiveFile string) {
 	var srcPaths []string
 	for _, src := range srcs {
-		srcPaths = append(srcPaths, filepath.Join(moduleSrcDir(ctx), src))
+		srcPaths = append(srcPaths, filepath.Join(ctx.ModuleDir(), src))
 	}
 
 	ctx.Build(pctx, blueprint.BuildParams{
@@ -548,14 +545,11 @@ func (g *GoBinary) Properties() []interface{} {
 
 func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	var (
-		name            = ctx.ModuleName()
-		objDir          = packageRoot(ctx)
-		archiveFile     = filepath.Join(objDir, name+".a")
-		testArchiveFile = filepath.Join(testRoot(ctx), name+".a")
-		aoutFile        = filepath.Join(objDir, name)
-		hasPlugins      = false
-		pluginSrc       = ""
-		genSrcs         = []string{}
+		name        = ctx.ModuleName()
+		archiveFile = pathForModuleOut(ctx, name+".a")
+		aoutFile    = pathForModuleOut(ctx, name)
+		hasPlugins  = false
+		genSrcs     = []string{}
 	)
 
 	if !g.skipInstall {
@@ -568,29 +562,31 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		}
 	})
 	if hasPlugins {
-		pluginSrc = filepath.Join(moduleGenSrcDir(ctx), "plugin.go")
+		pluginSrc := pathForModuleOut(ctx, "plugin.go")
 		genSrcs = append(genSrcs, pluginSrc)
-	}
 
-	if hasPlugins && !buildGoPluginLoader(ctx, "main", pluginSrc) {
-		return
+		if !buildGoPluginLoader(ctx, "main", pluginSrc) {
+			return
+		}
 	}
 
 	var srcs, testSrcs []string
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		srcs = append(g.properties.Srcs, g.properties.Darwin.Srcs...)
 		testSrcs = append(g.properties.TestSrcs, g.properties.Darwin.TestSrcs...)
-	} else if runtime.GOOS == "linux" {
+	case "linux":
 		srcs = append(g.properties.Srcs, g.properties.Linux.Srcs...)
 		testSrcs = append(g.properties.TestSrcs, g.properties.Linux.TestSrcs...)
 	}
 
-	testResultFile := buildGoTest(ctx, testRoot(ctx), testArchiveFile,
+	testRoot := pathForModuleOut(ctx, "test")
+	testResultFile := buildGoTest(ctx, testRoot,
 		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
 	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, objDir, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, directPackages, transitiveSrcs.ToList())
+	buildGoPackage(ctx, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, directPackages, transitiveSrcs.ToList())
 
 	linkImportcfgFile := aoutFile + ".importcfg"
 	linkDeps := buildImportcfgFile(ctx, linkImportcfgFile, transitivePackages.ToList(), true)
@@ -735,7 +731,7 @@ func buildImportcfgFile(ctx builderContext, out string, packages []GoPackageArch
 	return deps
 }
 
-func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
+func buildGoPackage(ctx blueprint.ModuleContext,
 	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string,
 	directDeps []GoPackageArchiveInfo, transitiveSrcs []string) {
 
@@ -745,7 +741,7 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 	deps = append(deps, buildImportcfgFile(ctx, importcfgFile, directDeps, true)...)
 	deps = append(deps, importcfgFile)
 
-	srcDir := moduleSrcDir(ctx)
+	srcDir := ctx.ModuleDir()
 	srcFiles := pathtools.PrefixPaths(srcs, srcDir)
 	srcFiles = append(srcFiles, genSrcs...)
 
@@ -780,7 +776,7 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
 	})
 }
 
-func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
+func buildGoTest(ctx blueprint.ModuleContext, testRoot,
 	pkgPath string, srcs, genSrcs, testSrcs []string, embedSrcs []string, testData []string) []string {
 
 	var testDeps []string
@@ -807,7 +803,7 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 		return nil
 	}
 
-	srcDir := moduleSrcDir(ctx)
+	srcDir := ctx.ModuleDir()
 	testFiles := pathtools.PrefixPaths(testSrcs, srcDir)
 
 	var testDataPaths []string
@@ -830,10 +826,11 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot, testPkgArchive,
 	testArchive := filepath.Join(testRoot, "test.a")
 	testBinary := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
+	testPkgArchive := filepath.Join(testRoot, "testPkg.a")
 
 	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, testRoot, pkgPath, testPkgArchive,
+	buildGoPackage(ctx, pkgPath, testPkgArchive,
 		append(srcs, testSrcs...), genSrcs, embedSrcs, directPackages, transitiveSrcs.ToList())
 
 	ctx.Build(pctx, blueprint.BuildParams{
@@ -980,11 +977,14 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 			pool = "console"
 		}
 
-		envAssignments := ""
+		var envAssignments strings.Builder
 		for k, v := range i.Env {
 			// NB: This is rife with quoting issues but we don't care because we trust
 			// soong_ui to not abuse this facility too much
-			envAssignments += k + "=" + v + " "
+			envAssignments.WriteString(k)
+			envAssignments.WriteString("=")
+			envAssignments.WriteString(v)
+			envAssignments.WriteString(" ")
 		}
 
 		// Build the main build.ninja
@@ -996,7 +996,7 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 			OrderOnly: i.OrderOnlyInputs,
 			Args: map[string]string{
 				"builder": primaryBuilderFile,
-				"env":     envAssignments,
+				"env":     envAssignments.String(),
 				"extra":   strings.Join(flags, " "),
 				"pool":    pool,
 			},
@@ -1032,32 +1032,12 @@ func (s *singleton) IncrementalSupported() bool {
 	return false
 }
 
-// packageRoot returns the module-specific package root directory path.  This
-// directory is where the final package .a files are output and where dependant
-// modules search for this package via -I arguments.
-func packageRoot(ctx blueprint.ModuleContext) string {
-	toolDir := ctx.Config().(BootstrapConfig).HostToolDir()
-	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "pkg")
-}
-
-// testRoot returns the module-specific package root directory path used for
-// building tests. The .a files generated here will include everything from
-// packageRoot, plus the test-only code.
-func testRoot(ctx blueprint.ModuleContext) string {
-	toolDir := ctx.Config().(BootstrapConfig).HostToolDir()
-	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "test")
-}
-
-// moduleSrcDir returns the path of the directory that all source file paths are
-// specified relative to.
-func moduleSrcDir(ctx blueprint.ModuleContext) string {
-	return ctx.ModuleDir()
-}
-
-// moduleGenSrcDir returns the module-specific generated sources path.
-func moduleGenSrcDir(ctx blueprint.ModuleContext) string {
-	toolDir := ctx.Config().(BootstrapConfig).HostToolDir()
-	return filepath.Join(toolDir, "go", ctx.ModuleName(), ctx.ModuleSubDir(), "gen")
+func pathForModuleOut(ctx blueprint.ModuleContext, path string) string {
+	if !filepath.IsLocal(path) {
+		panic("Path must be local: " + path)
+	}
+	soongOut := ctx.Config().(BootstrapConfig).SoongOutDir()
+	return filepath.Join(soongOut, ".intermediates", ctx.ModuleDir(), ctx.ModuleName(), ctx.ModuleSubDir(), path)
 }
 
 // prebuiltBuildTools stages host tools as implicit dependencies for Go unit tests.
