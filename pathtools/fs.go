@@ -129,8 +129,8 @@ type FileSystem interface {
 	// ListDirsRecursive returns a list of all the directories in a path, following symlinks if requested.
 	ListDirsRecursive(name string, follow ShouldFollowSymlinks) (dirs []string, err error)
 
-	// ReadDirNames returns a list of everything in a directory.
-	ReadDirNames(name string) ([]string, error)
+	// ReadDir reads the named directory, returning all its directory entries sorted by filename.
+	ReadDir(name string) ([]os.DirEntry, error)
 
 	// Readlink returns the destination of the named symbolic link.
 	Readlink(name string) (string, error)
@@ -295,22 +295,11 @@ func (fs *osFs) ListDirsRecursive(name string, follow ShouldFollowSymlinks) (dir
 	return listDirsRecursive(fs, name, follow)
 }
 
-func (fs *osFs) ReadDirNames(name string) ([]string, error) {
+func (fs *osFs) ReadDir(name string) ([]os.DirEntry, error) {
 	fs.acquire()
 	defer fs.release()
-	dir, err := os.Open(fs.toAbs(name))
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
 
-	contents, err := dir.Readdirnames(-1)
-	if err != nil {
-		return nil, err
-	}
-
-	sort.Strings(contents)
-	return contents, nil
+	return os.ReadDir(fs.toAbs(name))
 }
 
 func (fs *osFs) Readlink(name string) (string, error) {
@@ -636,7 +625,55 @@ func (m *mockFs) Stat(name string) (os.FileInfo, error) {
 	return &ms, nil
 }
 
-func (m *mockFs) ReadDirNames(name string) ([]string, error) {
+type mockFileInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+var _ fs.FileInfo = mockFileInfo{}
+var _ fs.DirEntry = mockFileInfo{}
+
+// Info implements [fs.DirEntry].
+func (m mockFileInfo) Info() (fs.FileInfo, error) {
+	return m, nil
+}
+
+// Type implements [fs.DirEntry].
+func (m mockFileInfo) Type() fs.FileMode {
+	return m.mode
+}
+
+// IsDir implements [fs.FileInfo].
+func (m mockFileInfo) IsDir() bool {
+	return m.mode&fs.ModeDir != 0
+}
+
+// ModTime implements [fs.FileInfo].
+func (m mockFileInfo) ModTime() time.Time {
+	panic("unimplemented")
+}
+
+// Mode implements [fs.FileInfo].
+func (m mockFileInfo) Mode() fs.FileMode {
+	return m.mode
+}
+
+// Name implements [fs.FileInfo].
+func (m mockFileInfo) Name() string {
+	return m.name
+}
+
+// Size implements [fs.FileInfo].
+func (m mockFileInfo) Size() int64 {
+	panic("unimplemented")
+}
+
+// Sys implements [fs.FileInfo].
+func (m mockFileInfo) Sys() any {
+	panic("unimplemented")
+}
+
+func (m *mockFs) ReadDir(name string) ([]os.DirEntry, error) {
 	name = filepath.Clean(name)
 	name = m.followSymlinks(name)
 
@@ -651,13 +688,37 @@ func (m *mockFs) ReadDirNames(name string) ([]string, error) {
 		return nil, os.NewSyscallError("readdir", syscall.ENOTDIR)
 	}
 
-	var ret []string
-	for _, f := range m.all {
-		dir, file := quickSplit(f)
-		if dir == name && len(file) > 0 && file[0] != '.' {
-			ret = append(ret, file)
+	var ret []os.DirEntry
+	for f := range m.dirs {
+		dir, fName := quickSplit(f)
+		if dir == name && len(fName) > 0 && fName[0] != '.' {
+			ret = append(ret, mockFileInfo{
+				name: fName,
+				mode: fs.ModeDir,
+			})
 		}
 	}
+	for f := range m.files {
+		dir, fName := quickSplit(f)
+		if dir == name && len(fName) > 0 && fName[0] != '.' {
+			ret = append(ret, mockFileInfo{
+				name: fName,
+				mode: 0,
+			})
+		}
+	}
+	for f := range m.symlinks {
+		dir, fName := quickSplit(f)
+		if dir == name && len(fName) > 0 && fName[0] != '.' {
+			ret = append(ret, mockFileInfo{
+				name: fName,
+				mode: fs.ModeSymlink,
+			})
+		}
+	}
+	sort.Slice(ret, func(i, j int) bool {
+		return ret[i].Name() < ret[j].Name()
+	})
 	return ret, nil
 }
 
@@ -716,40 +777,38 @@ func listDirsRecursiveRelative(fs FileSystem, name string, follow ShouldFollowSy
 	if depth > 255 {
 		return nil, fmt.Errorf("too many symlinks")
 	}
-	contents, err := fs.ReadDirNames(name)
+	contents, err := fs.ReadDir(name)
 	if err != nil {
 		return nil, err
 	}
 
 	var dirs []string
 	for _, f := range contents {
-		if f[0] == '.' {
+		fName := f.Name()
+		if fName[0] == '.' {
 			continue
 		}
-		f = filepath.Join(name, f)
-		var info os.FileInfo
-		if follow == DontFollowSymlinks {
-			info, err = fs.Lstat(f)
-			if err != nil {
+		fName = filepath.Join(name, fName)
+		isDir := f.IsDir()
+		if f.Type()&os.ModeSymlink != 0 {
+			if follow == DontFollowSymlinks {
 				continue
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-		} else {
-			info, err = fs.Stat(f)
-			if err != nil {
-				continue
+			} else if follow == FollowSymlinks {
+				info, err := fs.Stat(fName)
+				if err != nil {
+					continue
+				}
+				isDir = info.IsDir()
 			}
 		}
-		if info.IsDir() {
-			dirs = append(dirs, f)
-			subDirs, err := listDirsRecursiveRelative(fs, f, follow, depth)
+		if isDir {
+			dirs = append(dirs, fName)
+			subDirs, err := listDirsRecursiveRelative(fs, fName, follow, depth)
 			if err != nil {
 				return nil, err
 			}
 			for _, s := range subDirs {
-				dirs = append(dirs, filepath.Join(f, s))
+				dirs = append(dirs, filepath.Join(fName, s))
 			}
 		}
 	}
