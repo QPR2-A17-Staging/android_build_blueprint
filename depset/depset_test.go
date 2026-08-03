@@ -738,3 +738,19 @@ func TestDepSetSetMinus(t *testing.T) {
 		})
 	}
 }
+
+func TestDepSetNewZeroOptimization(t *testing.T) {
+	var zeroDepSet DepSet[string]
+	orders := []Order{POSTORDER, PREORDER, TOPOLOGICAL}
+
+	for _, order := range orders {
+		t.Run(order.String(), func(t *testing.T) {
+			// Passing a non-empty transitive slice containing only zero-valued DepSets
+			// should return the zero-valued DepSet (DepSet[T]{}) without allocating a new unique handle.
+			d := New(order, nil, []DepSet[string]{zeroDepSet, zeroDepSet})
+			if d != zeroDepSet {
+				t.Errorf("expected zero-valued DepSet when transitive slice contains only zero DepSets, got non-zero DepSet")
+			}
+		})
+	}
+}
