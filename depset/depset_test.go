@@ -754,3 +754,150 @@ func TestDepSetNewZeroOptimization(t *testing.T) {
 		})
 	}
 }
+
+func TestDepSetIsEmpty(t *testing.T) {
+	testCases := []struct {
+		name    string
+		depSet  func(order Order) DepSet[string]
+		isEmpty bool
+	}{
+		{
+			name: "zero value",
+			depSet: func(order Order) DepSet[string] {
+				var d DepSet[string]
+				return d
+			},
+			isEmpty: true,
+		},
+		{
+			name: "empty builder",
+			depSet: func(order Order) DepSet[string] {
+				return NewBuilder[string](order).Build()
+			},
+			isEmpty: true,
+		},
+		{
+			name: "empty direct slice",
+			depSet: func(order Order) DepSet[string] {
+				return New[string](order, nil, nil)
+			},
+			isEmpty: true,
+		},
+		{
+			name: "transitive empty depSet",
+			depSet: func(order Order) DepSet[string] {
+				emptyChild := NewBuilder[string](order).Build()
+				return NewBuilder[string](order).Transitive(emptyChild).Build()
+			},
+			isEmpty: true,
+		},
+		{
+			name: "nested transitive empty depSets",
+			depSet: func(order Order) DepSet[string] {
+				emptyChild := NewBuilder[string](order).Build()
+				emptyChildNested := NewBuilder[string](order).Transitive(emptyChild).Build()
+				return NewBuilder[string](order).Transitive(emptyChildNested).Build()
+			},
+			isEmpty: true,
+		},
+		{
+			name: "direct element",
+			depSet: func(order Order) DepSet[string] {
+				return NewBuilder[string](order).Direct("a").Build()
+			},
+			isEmpty: false,
+		},
+		{
+			name: "transitive non-empty depSet",
+			depSet: func(order Order) DepSet[string] {
+				nonEmptyChild := NewBuilder[string](order).Direct("a").Build()
+				return NewBuilder[string](order).Transitive(nonEmptyChild).Build()
+			},
+			isEmpty: false,
+		},
+		{
+			name: "mixed empty and non-empty transitive depSets",
+			depSet: func(order Order) DepSet[string] {
+				emptyChild := NewBuilder[string](order).Build()
+				nonEmptyChild := NewBuilder[string](order).Direct("a").Build()
+				return NewBuilder[string](order).Transitive(emptyChild, nonEmptyChild).Build()
+			},
+			isEmpty: false,
+		},
+	}
+
+	orders := []Order{POSTORDER, PREORDER, TOPOLOGICAL}
+
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, order := range orders {
+				t.Run(order.String(), func(t *testing.T) {
+					d := tt.depSet(order)
+					if g, w := d.IsEmpty(), tt.isEmpty; g != w {
+						t.Errorf("IsEmpty() = %v, want %v", g, w)
+					}
+					if g, w := d.IsEmpty(), len(d.ToList()) == 0; g != w {
+						t.Errorf("IsEmpty() = %v, but len(ToList()) == 0 is %v", g, w)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDepSetZeroEquivalence(t *testing.T) {
+	var zeroDepSet DepSet[string]
+	orders := []Order{POSTORDER, PREORDER, TOPOLOGICAL}
+
+	for _, order := range orders {
+		t.Run(order.String(), func(t *testing.T) {
+			empty1 := NewBuilder[string](order).Build()
+			empty2 := NewBuilder[string](order).Transitive(empty1).Build()
+
+			testCases := []struct {
+				name   string
+				depSet DepSet[string]
+			}{
+				{
+					name:   "New with nil direct and nil transitive",
+					depSet: New[string](order, nil, nil),
+				},
+				{
+					name:   "New with zero-length slice direct and nil transitive",
+					depSet: New[string](order, []string{}, nil),
+				},
+				{
+					name:   "New with zero-length slice direct and zero transitive slice",
+					depSet: New[string](order, []string{}, []DepSet[string]{zeroDepSet, zeroDepSet}),
+				},
+				{
+					name:   "New with zero-length slice direct and empty child DepSets",
+					depSet: New[string](order, []string{}, []DepSet[string]{empty1, empty2}),
+				},
+				{
+					name:   "Builder Build without elements",
+					depSet: NewBuilder[string](order).Build(),
+				},
+				{
+					name:   "Builder Transitive with empty DepSets",
+					depSet: NewBuilder[string](order).Transitive(empty1, empty2).Build(),
+				},
+				{
+					name:   "SetMinus resulting in empty DepSet",
+					depSet: NewBuilder[string](order).Direct("a").Build().SetMinus(NewBuilder[string](order).Direct("a").Build()),
+				},
+			}
+
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.depSet != zeroDepSet {
+						t.Errorf("expected DepSet to be equal (==) to zero value DepSet, got %v", tc.depSet)
+					}
+					if !tc.depSet.IsEmpty() {
+						t.Errorf("expected IsEmpty() to be true")
+					}
+				})
+			}
+		})
+	}
+}

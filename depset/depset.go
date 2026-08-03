@@ -469,6 +469,12 @@ func (d DepSet[T]) ToList() []T {
 	return list
 }
 
+// IsEmpty returns true if the DepSet has no direct or transitive elements.
+func (d DepSet[T]) IsEmpty() bool {
+	var zeroDepSet DepSet[T]
+	return d == zeroDepSet
+}
+
 // SetMinus returns a new DepSet containing elements in the receiver DepSet 'd'
 // that are not present in the 'other' DepSet. The resulting DepSet is "flat"
 // (it has no transitive members) and inherits the traversal order from the receiver 'd'.

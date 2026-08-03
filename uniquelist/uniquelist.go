@@ -76,6 +76,12 @@ func (s UniqueList[T]) Len() int {
 	return len(*s.p)
 }
 
+// IsEmpty returns true if the UniqueList is empty.
+func (s UniqueList[T]) IsEmpty() bool {
+	var zero UniqueList[T]
+	return s == zero
+}
+
 // ToSlice returns a slice containing a shallow copy of the list.
 func (s UniqueList[T]) ToSlice() []T {
 	if s.p == nil {
