@@ -93,6 +93,10 @@ type BootstrapConfig interface {
 	// IsActionSandboxedBuild() returns true if this build is run with action
 	// sandboxing enabled, which would run individual actions in a sandbox.
 	IsActionSandboxedBuild() bool
+
+	// UsesExtraDevBuildRbeActions() returns true if this build is running
+	// as a dev build (not CI) and should enable some more Rbe actions.
+	UsesExtraDevBuildRbeActions() bool
 }
 
 type StopBefore int

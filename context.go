@@ -65,10 +65,11 @@ const OutFilePermissions = 0666
 const BuildActionsCacheFile = "build_actions.gob"
 const OrderOnlyStringsCacheFile = "order_only_strings.gob"
 
-// sandboxConfig is an interface for config objects that can report if the
-// build is action sandboxed.
-type sandboxConfig interface {
+// parseRuleParamsConfig is an interface for config objects needed by
+// the parseRuleParams function.
+type parseRuleParamsConfig interface {
 	IsActionSandboxedBuild() bool
+	UsesExtraDevBuildRbeActions() bool
 }
 
 type SandboxedAction struct {
@@ -6753,7 +6754,7 @@ func (c *Context) getModule(moduleName string, variant []Variation) *moduleInfo 
 
 // RecordSandboxMetrics visits all the rules and records their sandboxing state in the metrics.
 func (c *Context) RecordSandboxMetrics(config any) {
-	sbConfig := config.(sandboxConfig)
+	sbConfig := config.(parseRuleParamsConfig)
 
 	if !sbConfig.IsActionSandboxedBuild() {
 		return
