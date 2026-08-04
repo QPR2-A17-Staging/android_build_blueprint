@@ -328,6 +328,14 @@ func New[T depSettableType](order Order, direct []T, transitive []DepSet[T]) Dep
 		}
 	}
 
+	// Optimization:  If both the direct and transitive lists are empty then this DepSet is semantically
+	// equivalent to the zero valued DepSet (effectively a nil pointer).  Returning the zero value will
+	// allow this DepSet to be skipped in DepSets that reference this one as a transitive input, saving
+	// memory.
+	if len(direct) == 0 && nonEmptyTransitiveCount == 0 {
+		return DepSet[T]{}
+	}
+
 	directCopy = slices.Clone(direct)
 	if nonEmptyTransitiveCount > 0 {
 		transitiveCopy = make([]DepSet[T], 0, nonEmptyTransitiveCount)
@@ -348,14 +356,6 @@ func New[T depSettableType](order Order, direct []T, transitive []DepSet[T]) Dep
 		if t != zeroDepSet {
 			transitiveCopy = append(transitiveCopy, t)
 		}
-	}
-
-	// Optimization:  If both the direct and transitive lists are empty then this DepSet is semantically
-	// equivalent to the zero valued DepSet (effectively a nil pointer).  Returning the zero value will
-	// allow this DepSet to be skipped in DepSets that reference this one as a transitive input, saving
-	// memory.
-	if len(directCopy) == 0 && len(transitive) == 0 {
-		return DepSet[T]{}
 	}
 
 	// Create a depSet to hold the contents.
@@ -467,6 +467,12 @@ func (d DepSet[T]) ToList() []T {
 		slices.Reverse(list)
 	}
 	return list
+}
+
+// IsEmpty returns true if the DepSet has no direct or transitive elements.
+func (d DepSet[T]) IsEmpty() bool {
+	var zeroDepSet DepSet[T]
+	return d == zeroDepSet
 }
 
 // SetMinus returns a new DepSet containing elements in the receiver DepSet 'd'

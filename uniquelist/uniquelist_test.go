@@ -91,6 +91,69 @@ func TestUniqueList(t *testing.T) {
 			if g, w := uniqueList.Len(), len(testCase.in); g != w {
 				t.Errorf("incorrect Len(), want %v, got %v", w, g)
 			}
+
+			if g, w := uniqueList.IsEmpty(), len(testCase.in) == 0; g != w {
+				t.Errorf("incorrect IsEmpty(), want %v, got %v", w, g)
+			}
+
+			// Verify that IsEmpty() matches (Len() == 0)
+			if uniqueList.IsEmpty() != (uniqueList.Len() == 0) {
+				t.Errorf("IsEmpty() != (Len() == 0), IsEmpty() = %v, Len() = %v", uniqueList.IsEmpty(), uniqueList.Len())
+			}
+		})
+	}
+
+	t.Run("zeroValue", func(t *testing.T) {
+		var zero UniqueList[int]
+		if !zero.IsEmpty() {
+			t.Errorf("expected zero value UniqueList to be empty")
+		}
+		if zero.Len() != 0 {
+			t.Errorf("expected zero value UniqueList Len() to be 0, got %d", zero.Len())
+		}
+		if zero.IsEmpty() != (zero.Len() == 0) {
+			t.Errorf("IsEmpty() != (Len() == 0) for zero value UniqueList")
+		}
+	})
+}
+
+func TestUniqueListZeroEquivalence(t *testing.T) {
+	var zero UniqueList[int]
+
+	testCases := []struct {
+		name       string
+		uniqueList UniqueList[int]
+	}{
+		{
+			name:       "zero value declaration",
+			uniqueList: zero,
+		},
+		{
+			name:       "Make with nil",
+			uniqueList: Make[int](nil),
+		},
+		{
+			name:       "Make with empty literal []int{}",
+			uniqueList: Make[int]([]int{}),
+		},
+		{
+			name:       "Make with make([]int, 0)",
+			uniqueList: Make[int](make([]int, 0)),
+		},
+		{
+			name:       "Make with make([]int, 0, 10) non-zero capacity",
+			uniqueList: Make[int](make([]int, 0, 10)),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.uniqueList != zero {
+				t.Errorf("expected UniqueList to be equal (==) to zero value UniqueList, got %v", tc.uniqueList)
+			}
+			if !tc.uniqueList.IsEmpty() {
+				t.Errorf("expected IsEmpty() to be true")
+			}
 		})
 	}
 }

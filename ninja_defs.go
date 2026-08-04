@@ -53,6 +53,7 @@ type RemoteEnabledStatus int
 const (
 	RemoteEnabledDefault RemoteEnabledStatus = iota
 	RemoteEnabled
+	RemoteEnabledDevBuilds
 	RemoteDisabled
 )
 
@@ -283,7 +284,9 @@ type ruleDef struct {
 	Source           string
 }
 
-func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, error) {
+func parseRuleParams(configAny any, scope scope, params *RuleParams) (*ruleDef, error) {
+
+	config := configAny.(parseRuleParamsConfig)
 
 	r := &ruleDef{
 		Comment:   params.Comment,
@@ -380,7 +383,7 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 	// sandbox_disabled variable should be written to the ninja file only when
 	// action sandboxing is enabled, to account for the executors that do not
 	// support this variable.
-	if config.(sandboxConfig).IsActionSandboxedBuild() {
+	if config.IsActionSandboxedBuild() {
 		if params.SandboxDisabled {
 			r.Variables["sandbox_disabled"] = simpleNinjaString("true")
 		}
@@ -402,6 +405,8 @@ func parseRuleParams(config any, scope scope, params *RuleParams) (*ruleDef, err
 		remote = false
 	case RemoteEnabled:
 		remote = true
+	case RemoteEnabledDevBuilds:
+		remote = config.UsesExtraDevBuildRbeActions()
 	case RemoteEnabledDefault:
 		remote = false
 	default:
