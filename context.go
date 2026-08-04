@@ -772,6 +772,7 @@ type commonIncrementalInfo struct {
 	globCacheLock         sync.Mutex
 	globCache             []globResultCache
 	providerInfo
+	ninjaFileDeps []string
 }
 
 type variant struct {
@@ -4369,6 +4370,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 					}
 
 					module.logicModule.GenerateBuildActions(mctx)
+					module.ninjaFileDeps = mctx.ninjaFileDeps
 				}
 				module.calculateProviderHash()
 			}()
@@ -4393,7 +4395,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 				return true
 			}
 
-			depsCh <- mctx.ninjaFileDeps
+			depsCh <- module.ninjaFileDeps
 
 			if module.freeAfterGenerateBuildActions {
 				// This module is freed after GenerateBuildActions complete, requiring all future accesses
@@ -4498,6 +4500,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 		c.restoreSingleton(info)
 		if !info.incrementalRestored || c.incrementalProviderTest {
 			info.singleton.GenerateBuildActions(sctx)
+			info.ninjaFileDeps = sctx.ninjaFileDeps
 		}
 		// A caching entry for singletons is only written if the singleton
 		// depends on at least one provider. If zero providers are consumed,
@@ -4544,6 +4547,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 					ProviderHashes:           providerHashes,
 					DependencyProviderHashes: cache,
 					GlobCache:                info.globCache,
+					NinjaFileDeps:            info.ninjaFileDeps,
 				}); err != nil {
 				panic(err)
 			}
@@ -4557,7 +4561,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 		return deps, errs
 	}
 
-	deps = append(deps, sctx.ninjaFileDeps...)
+	deps = append(deps, info.ninjaFileDeps...)
 	info.subninjas = append(info.subninjas, sctx.subninjas...)
 
 	newErrs := c.processLocalBuildActions(&info.actionDefs,
@@ -4626,6 +4630,7 @@ func (c *Context) restoreSingleton(info *singletonInfo) {
 		info.hasUnrestoredProvider[provider.Id.id].Store(true)
 		info.providerInitialValueHashes[provider.Id.id] = provider.Hash
 	}
+	info.ninjaFileDeps = data.NinjaFileDeps
 	info.incrementalRestored = true
 }
 

@@ -41,6 +41,7 @@ func bpSetup(t *testing.T, bp string) *Context {
 	ctx.RegisterModuleType("incremental_transitive_module", newIncrementalTransitiveModule)
 	ctx.RegisterModuleType("foo_module", newFooModule)
 	ctx.RegisterModuleType("bar_module", newBarModule)
+	ctx.RegisterModuleType("ninja_file_dep_module", newNinjaFileDepModule)
 
 	_, errs := ctx.ParseBlueprintsFiles("Android.bp", nil)
 	if len(errs) > 0 {
@@ -1096,4 +1097,110 @@ func addDepToModule(t *testing.T, bp, module, dep string) string {
 	}
 
 	return bpm.String()
+}
+
+type ninjaFileDepSingleton struct {
+	GenerateBuildActionsCalled int
+}
+
+func (s *ninjaFileDepSingleton) GenerateBuildActions(ctx SingletonContext) {
+	s.GenerateBuildActionsCalled++
+	ctx.Build(pctx, BuildParams{
+		Rule:    Phony,
+		Outputs: []string{"ninja_file_dep_singleton"},
+	})
+	ctx.AddNinjaFileDeps("test_ninja_file_dep_from_singleton")
+	ctx.VisitAllModules(func(module Module) {
+		ctx.ModuleProvider(module, IncrementalTestProviderKey)
+	})
+	ctx.SetSingletonProvider(singletonTestInfoProvider, IncrementalTestInfo{Value: "ninja_file_dep_singleton"})
+}
+
+func (s *ninjaFileDepSingleton) IncrementalSupported() bool {
+	return true
+}
+
+func ninjaFileDepSingletonFactory() Singleton {
+	return &ninjaFileDepSingleton{}
+}
+
+type ninjaFileDepModule struct {
+	baseTestModule
+}
+
+func newNinjaFileDepModule() (Module, []interface{}) {
+	m := &ninjaFileDepModule{}
+	return m, []interface{}{&m.baseTestModule.properties, &m.SimpleName.Properties}
+}
+
+func (m *ninjaFileDepModule) GenerateBuildActions(ctx ModuleContext) {
+	m.baseTestModule.GenerateBuildActions(ctx)
+	ctx.AddNinjaFileDeps("test_ninja_file_dep_from_module")
+}
+
+func TestAddNinjaFileDepsCachingAndRestoring(t *testing.T) {
+	bp := `
+		ninja_file_dep_module {
+			name: "MyNinjaFileDepModule",
+			outputs: ["MyNinjaFileDepModule_phony_output"],
+		}
+	`
+	ctx := bpSetup(t, bp)
+	ctx.RegisterSingletonType("ninja_file_dep_singleton", ninjaFileDepSingletonFactory, false)
+
+	cache := &KeyValueStoreCache{}
+	if err := cache.openForTests(); err != nil {
+		t.Fatalf("failed to open cache: %s", err)
+	}
+	ctx.keyValueStoreCache = cache
+	ctx.SetIncrementalEnabled(true)
+	ctx.SetIncrementalAnalysis(true)
+
+	// First build: fresh execution
+	deps, errs := ctx.PrepareBuildActions(nil)
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if !slices.Contains(deps, "test_ninja_file_dep_from_module") {
+		t.Errorf("expected deps to contain 'test_ninja_file_dep_from_module', got %v", deps)
+	}
+	if !slices.Contains(deps, "test_ninja_file_dep_from_singleton") {
+		t.Errorf("expected deps to contain 'test_ninja_file_dep_from_singleton', got %v", deps)
+	}
+
+	buf := bytes.NewBuffer(nil)
+	w := newNinjaWriter(buf)
+	if err := ctx.writeAllModuleActions(w, true, "test.ninja"); err != nil {
+		t.Fatalf("failed to write module actions: %v", err)
+	}
+	if err := ctx.writeAllSingletonActions(w); err != nil {
+		t.Fatalf("failed to write singleton actions: %v", err)
+	}
+	ctx.keyValueStoreCache.flush()
+
+	// Second build: incremental restore from cache
+	oldCache := ctx.keyValueStoreCache
+	ctx = bpSetup(t, bp)
+	ctx.RegisterSingletonType("ninja_file_dep_singleton", ninjaFileDepSingletonFactory, false)
+	ctx.keyValueStoreCache = oldCache
+	ctx.SetIncrementalEnabled(true)
+	ctx.SetIncrementalAnalysis(true)
+
+	deps, errs = ctx.PrepareBuildActions(nil)
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+
+	seqSingletonInfo := ctx.singletonByName("ninja_file_dep_singleton")
+	seqSingleton := seqSingletonInfo.singleton.(*ninjaFileDepSingleton)
+	if seqSingleton.GenerateBuildActionsCalled != 0 {
+		t.Errorf("expected ninjaFileDepSingleton GenerateBuildActions to not be called on restore, got %d", seqSingleton.GenerateBuildActionsCalled)
+	}
+
+	if !slices.Contains(deps, "test_ninja_file_dep_from_module") {
+		t.Errorf("expected restored deps to contain 'test_ninja_file_dep_from_module', got %v", deps)
+	}
+	if !slices.Contains(deps, "test_ninja_file_dep_from_singleton") {
+		t.Errorf("expected restored deps to contain 'test_ninja_file_dep_from_singleton', got %v", deps)
+	}
 }
