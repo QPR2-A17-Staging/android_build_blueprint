@@ -276,7 +276,8 @@ type Context struct {
 	// If splitAllVariants is true, all variants will be created upfront rather than on-demand.
 	splitAllVariants bool
 
-	partialAnalysisTargets []string
+	partialAnalysisTargets         []string
+	partialAnalysisTargetsFromFile string
 
 	mandatoryAnalysisTargets []string
 
@@ -1182,6 +1183,29 @@ func (c *Context) SetPartialAnalysisTargets(targets string) {
 	}
 }
 
+func (c *Context) GetPartialAnalysisTargetsFromFile() string {
+	return c.partialAnalysisTargetsFromFile
+}
+
+func (c *Context) UnknownPartialAnalysisTargets(requested []string) bool {
+	knownModuleGroups := make(map[string]bool)
+	for _, mg := range c.moduleGroups {
+		knownModuleGroups[mg.name] = true
+	}
+	unknown := false
+	for _, r := range requested {
+		if _, exists := knownModuleGroups[r]; !exists {
+			unknown = true
+			break
+		}
+	}
+	return unknown
+}
+
+func (c *Context) SetPartialAnalysisTargetsFromFile(file string) {
+	c.partialAnalysisTargetsFromFile = file
+}
+
 func (c *Context) SetMandatoryAnalysisTargets(targets []string) {
 	c.mandatoryAnalysisTargets = targets
 }
@@ -1194,6 +1218,18 @@ func (c *Context) AppendMandatoryAnalysisTargets(targets []string) {
 
 func (c *Context) GetPartialAnalysisTargets() []string {
 	return c.partialAnalysisTargets
+}
+
+func (c *Context) WritePartialAnalysisAvailableTargets() error {
+	active := make([]string, 0, len(c.moduleGroups))
+	for _, mg := range c.moduleGroups {
+		if !mg.passive {
+			active = append(active, mg.name)
+		}
+	}
+	filePath := filepath.Join(c.SrcDir(), filepath.Dir(c.GetPartialAnalysisTargetsFromFile()), "partial_analysis_available_modules.txt")
+	err := os.WriteFile(filePath, []byte(strings.Join(active, ",")), 0666)
+	return err
 }
 
 func (c *Context) GetSplitAllVariants() bool {
