@@ -1221,9 +1221,14 @@ func (c *Context) GetPartialAnalysisTargets() []string {
 }
 
 func (c *Context) WritePartialAnalysisAvailableTargets() error {
+	fullAnalysisFallback := len(c.GetPartialAnalysisTargets()) == 0
 	active := make([]string, 0, len(c.moduleGroups))
 	for _, mg := range c.moduleGroups {
-		if !mg.passive {
+		if fullAnalysisFallback {
+			// full analysis fallback, all modules are active.
+			active = append(active, mg.name)
+		} else if !mg.passive {
+			// partial analysis active
 			active = append(active, mg.name)
 		}
 	}
