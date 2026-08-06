@@ -124,4 +124,3 @@ func TestConfigurableClone(t *testing.T) {
 		t.Fatalf("Expected cloned prop value to be test_val, got %v", val)
 	}
 }
-
