@@ -235,9 +235,12 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 		}
 	}
 
+	// If a user has requested partial analysis, print out the list of all active modules.
+	// For partial analysis: This will be module groups that are not passive
+	// For full analysis fallback: This will be all module groups.
 	// Emit the list of all active modules in this partial analysis run.
 	// soong_ui will use this in the next build to skip reanlysis when possible.
-	if len(ctx.GetPartialAnalysisTargets()) > 0 {
+	if ctx.GetPartialAnalysisTargetsFromFile() != "" {
 		if err := ctx.WritePartialAnalysisAvailableTargets(); err != nil {
 			return nil, fmt.Errorf("error writing available partial analysis targets: %s", err)
 		}
