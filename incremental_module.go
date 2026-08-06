@@ -137,6 +137,7 @@ func (m *moduleInfo) restoreModuleBuildActions(ctx *Context) bool {
 	}
 
 	m.orderOnlyStrings = data.OrderOnlyStrings
+	m.ninjaFileDeps = data.NinjaFileDeps
 	for _, str := range data.OrderOnlyStrings {
 		if !strings.HasPrefix(str, "dedup-") {
 			continue
@@ -222,6 +223,7 @@ func (m *moduleInfo) cacheModuleBuildActions(ctx gobtools.EncContext, buildActio
 		ProviderHashes:   providerHashes,
 		OrderOnlyStrings: m.orderOnlyStrings,
 		GlobCache:        m.globCache,
+		NinjaFileDeps:    m.ninjaFileDeps,
 	}
 
 	err := buildActionsCache.writeModuleBuildAction(ctx, m.buildActionCacheKey, &buildActionData)

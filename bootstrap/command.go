@@ -42,11 +42,12 @@ type Args struct {
 	TraceFile  string
 
 	// Debug data json file
-	ModuleDebugFile         string
-	IncrementalBuildActions bool
-	IncrementalProviderTest bool
-	IncrementalDebugFile    string
-	PartialAnalysisTargets  string
+	ModuleDebugFile                string
+	IncrementalBuildActions        bool
+	IncrementalProviderTest        bool
+	IncrementalDebugFile           string
+	PartialAnalysisTargets         string
+	PartialAnalysisTargetsFromFile string
 }
 
 // RegisterGoModuleTypes adds module types to build tools written in golang
@@ -130,6 +131,21 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 	} else {
 		ctx.EndEvent("parse_bp")
 		ninjaDeps = append(ninjaDeps, blueprintFiles...)
+	}
+
+	// If a user has requested partial analysis, attempt partial analysis from the args passed to `m`
+	// If the args are not soong module names (e.g. intermediates or installed files), fallback to full.
+	if ctx.GetPartialAnalysisTargetsFromFile() != "" {
+		requestedTargetsData, err := os.ReadFile(blueprint.JoinPath(ctx.SrcDir(), ctx.GetPartialAnalysisTargetsFromFile()))
+		if err != nil {
+			return nil, fmt.Errorf("Could not determine targets for partial analysis %v\n", err.Error())
+		}
+		requestedTargets := string(requestedTargetsData)
+		if ctx.UnknownPartialAnalysisTargets(strings.Split(requestedTargets, ",")) {
+			ctx.SetPartialAnalysisTargets("") // fallback to full analysis.
+		} else {
+			ctx.SetPartialAnalysisTargets(requestedTargets) // use as the seed for partial analysis.
+		}
 	}
 
 	if resolvedDeps, errs := ctx.ResolveDependencies(config); len(errs) > 0 {
@@ -216,6 +232,17 @@ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, conf
 		ctx.EndEvent("cache_build_actions")
 		if err != nil {
 			return nil, fmt.Errorf("error cache build actions: %s", err)
+		}
+	}
+
+	// If a user has requested partial analysis, print out the list of all active modules.
+	// For partial analysis: This will be module groups that are not passive
+	// For full analysis fallback: This will be all module groups.
+	// Emit the list of all active modules in this partial analysis run.
+	// soong_ui will use this in the next build to skip reanlysis when possible.
+	if ctx.GetPartialAnalysisTargetsFromFile() != "" {
+		if err := ctx.WritePartialAnalysisAvailableTargets(); err != nil {
+			return nil, fmt.Errorf("error writing available partial analysis targets: %s", err)
 		}
 	}
 

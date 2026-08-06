@@ -425,12 +425,27 @@ func (r ModuleActionCachedData) Encode(ctx gobtools.EncContext, buf *bytes.Buffe
 			}
 		}
 	}
+
+	if r.NinjaFileDeps == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.NinjaFileDeps)); err != nil {
+			return err
+		}
+		for val5 := 0; val5 < len(r.NinjaFileDeps); val5++ {
+			if err = gobtools.EncodeString(buf, r.NinjaFileDeps[val5]); err != nil {
+				return err
+			}
+		}
+	}
 	return err
 }
 
 func (r ModuleActionCachedData) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":blueprint.ModuleActionCachedData")
-	hasher.WriteInt(4)
+	hasher.WriteInt(5)
 	hasher.WriteString(":blueprint.proptools.Hash")
 	hasher.WriteString(":.[1]uint64")
 	hasher.WriteInt(len(r.InputHash))
@@ -457,6 +472,12 @@ func (r ModuleActionCachedData) CustomHash(hasher *proptools.Hasher) error {
 		if err := r.GlobCache[val4].CustomHash(hasher); err != nil {
 			return err
 		}
+	}
+	hasher.WriteString(":.[]string")
+	hasher.WriteInt(len(r.NinjaFileDeps))
+	for val5 := 0; val5 < len(r.NinjaFileDeps); val5++ {
+		hasher.WriteString(":.string")
+		hasher.WriteString(r.NinjaFileDeps[val5])
 	}
 	return nil
 }
@@ -509,6 +530,21 @@ func (r *ModuleActionCachedData) Decode(ctx gobtools.EncContext, buf *bytes.Read
 		r.GlobCache = make([]globResultCache, val14)
 		for val15 := 0; val15 < int(val14); val15++ {
 			if err = r.GlobCache[val15].Decode(ctx, buf); err != nil {
+				return err
+			}
+		}
+	}
+
+	var val18 int
+	err = gobtools.DecodeInt(buf, &val18)
+	if err != nil {
+		return err
+	}
+	if val18 != -1 {
+		r.NinjaFileDeps = make([]string, val18)
+		for val19 := 0; val19 < int(val18); val19++ {
+			err = gobtools.DecodeString(buf, &r.NinjaFileDeps[val19])
+			if err != nil {
 				return err
 			}
 		}
@@ -575,12 +611,27 @@ func (r SingletonActionCachedData) Encode(ctx gobtools.EncContext, buf *bytes.Bu
 			}
 		}
 	}
+
+	if r.NinjaFileDeps == nil {
+		if err = gobtools.EncodeInt(buf, -1); err != nil {
+			return err
+		}
+	} else {
+		if err = gobtools.EncodeInt(buf, len(r.NinjaFileDeps)); err != nil {
+			return err
+		}
+		for val6 := 0; val6 < len(r.NinjaFileDeps); val6++ {
+			if err = gobtools.EncodeString(buf, r.NinjaFileDeps[val6]); err != nil {
+				return err
+			}
+		}
+	}
 	return err
 }
 
 func (r SingletonActionCachedData) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":blueprint.SingletonActionCachedData")
-	hasher.WriteInt(3)
+	hasher.WriteInt(4)
 	hasher.WriteString(":.[]ProviderHash")
 	hasher.WriteInt(len(r.ProviderHashes))
 	for val1 := 0; val1 < len(r.ProviderHashes); val1++ {
@@ -612,6 +663,12 @@ func (r SingletonActionCachedData) CustomHash(hasher *proptools.Hasher) error {
 		if err := r.GlobCache[val6].CustomHash(hasher); err != nil {
 			return err
 		}
+	}
+	hasher.WriteString(":.[]string")
+	hasher.WriteInt(len(r.NinjaFileDeps))
+	for val7 := 0; val7 < len(r.NinjaFileDeps); val7++ {
+		hasher.WriteString(":.string")
+		hasher.WriteString(r.NinjaFileDeps[val7])
 	}
 	return nil
 }
@@ -666,6 +723,21 @@ func (r *SingletonActionCachedData) Decode(ctx gobtools.EncContext, buf *bytes.R
 		r.GlobCache = make([]globResultCache, val15)
 		for val16 := 0; val16 < int(val15); val16++ {
 			if err = r.GlobCache[val16].Decode(ctx, buf); err != nil {
+				return err
+			}
+		}
+	}
+
+	var val19 int
+	err = gobtools.DecodeInt(buf, &val19)
+	if err != nil {
+		return err
+	}
+	if val19 != -1 {
+		r.NinjaFileDeps = make([]string, val19)
+		for val20 := 0; val20 < int(val19); val20++ {
+			err = gobtools.DecodeString(buf, &r.NinjaFileDeps[val20])
+			if err != nil {
 				return err
 			}
 		}

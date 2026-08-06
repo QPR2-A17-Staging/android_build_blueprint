@@ -276,7 +276,8 @@ type Context struct {
 	// If splitAllVariants is true, all variants will be created upfront rather than on-demand.
 	splitAllVariants bool
 
-	partialAnalysisTargets []string
+	partialAnalysisTargets         []string
+	partialAnalysisTargetsFromFile string
 
 	mandatoryAnalysisTargets []string
 
@@ -773,6 +774,7 @@ type commonIncrementalInfo struct {
 	globCacheLock         sync.Mutex
 	globCache             []globResultCache
 	providerInfo
+	ninjaFileDeps []string
 }
 
 type variant struct {
@@ -1182,6 +1184,29 @@ func (c *Context) SetPartialAnalysisTargets(targets string) {
 	}
 }
 
+func (c *Context) GetPartialAnalysisTargetsFromFile() string {
+	return c.partialAnalysisTargetsFromFile
+}
+
+func (c *Context) UnknownPartialAnalysisTargets(requested []string) bool {
+	knownModuleGroups := make(map[string]bool)
+	for _, mg := range c.moduleGroups {
+		knownModuleGroups[mg.name] = true
+	}
+	unknown := false
+	for _, r := range requested {
+		if _, exists := knownModuleGroups[r]; !exists {
+			unknown = true
+			break
+		}
+	}
+	return unknown
+}
+
+func (c *Context) SetPartialAnalysisTargetsFromFile(file string) {
+	c.partialAnalysisTargetsFromFile = file
+}
+
 func (c *Context) SetMandatoryAnalysisTargets(targets []string) {
 	c.mandatoryAnalysisTargets = targets
 }
@@ -1194,6 +1219,23 @@ func (c *Context) AppendMandatoryAnalysisTargets(targets []string) {
 
 func (c *Context) GetPartialAnalysisTargets() []string {
 	return c.partialAnalysisTargets
+}
+
+func (c *Context) WritePartialAnalysisAvailableTargets() error {
+	fullAnalysisFallback := len(c.GetPartialAnalysisTargets()) == 0
+	active := make([]string, 0, len(c.moduleGroups))
+	for _, mg := range c.moduleGroups {
+		if fullAnalysisFallback {
+			// full analysis fallback, all modules are active.
+			active = append(active, mg.name)
+		} else if !mg.passive {
+			// partial analysis active
+			active = append(active, mg.name)
+		}
+	}
+	filePath := filepath.Join(c.SrcDir(), filepath.Dir(c.GetPartialAnalysisTargetsFromFile()), "partial_analysis_available_modules.txt")
+	err := os.WriteFile(filePath, []byte(strings.Join(active, ",")), 0666)
+	return err
 }
 
 func (c *Context) GetSplitAllVariants() bool {
@@ -4370,6 +4412,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 					}
 
 					module.logicModule.GenerateBuildActions(mctx)
+					module.ninjaFileDeps = mctx.ninjaFileDeps
 				}
 				module.calculateProviderHash()
 			}()
@@ -4394,7 +4437,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 				return true
 			}
 
-			depsCh <- mctx.ninjaFileDeps
+			depsCh <- module.ninjaFileDeps
 
 			if module.freeAfterGenerateBuildActions {
 				// This module is freed after GenerateBuildActions complete, requiring all future accesses
@@ -4499,6 +4542,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 		c.restoreSingleton(info)
 		if !info.incrementalRestored || c.incrementalProviderTest {
 			info.singleton.GenerateBuildActions(sctx)
+			info.ninjaFileDeps = sctx.ninjaFileDeps
 		}
 		// A caching entry for singletons is only written if the singleton
 		// depends on at least one provider. If zero providers are consumed,
@@ -4545,6 +4589,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 					ProviderHashes:           providerHashes,
 					DependencyProviderHashes: cache,
 					GlobCache:                info.globCache,
+					NinjaFileDeps:            info.ninjaFileDeps,
 				}); err != nil {
 				panic(err)
 			}
@@ -4558,7 +4603,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 		return deps, errs
 	}
 
-	deps = append(deps, sctx.ninjaFileDeps...)
+	deps = append(deps, info.ninjaFileDeps...)
 	info.subninjas = append(info.subninjas, sctx.subninjas...)
 
 	newErrs := c.processLocalBuildActions(&info.actionDefs,
@@ -4627,6 +4672,7 @@ func (c *Context) restoreSingleton(info *singletonInfo) {
 		info.hasUnrestoredProvider[provider.Id.id].Store(true)
 		info.providerInitialValueHashes[provider.Id.id] = provider.Hash
 	}
+	info.ninjaFileDeps = data.NinjaFileDeps
 	info.incrementalRestored = true
 }
 
