@@ -901,3 +901,52 @@ func TestDepSetZeroEquivalence(t *testing.T) {
 		})
 	}
 }
+
+func makeBenchmarkTree(order Order, prefix string, depth, width int) DepSet[string] {
+	if depth <= 0 {
+		return NewBuilder[string](order).Direct(fmt.Sprintf("%s_leaf", prefix)).Build()
+	}
+	builder := NewBuilder[string](order)
+	for i := 0; i < width; i++ {
+		builder.Direct(fmt.Sprintf("%s_d%d_w%d", prefix, depth, i))
+		child := makeBenchmarkTree(order, fmt.Sprintf("%s_c%d", prefix, i), depth-1, width)
+		builder.Transitive(child)
+	}
+	return builder.Build()
+}
+
+func BenchmarkSetMinus(b *testing.B) {
+	sizes := []struct {
+		name  string
+		depth int
+		width int
+	}{
+		{"Small_Depth2_Width3", 2, 3},
+		{"Medium_Depth3_Width5", 3, 5},
+		{"Large_Depth4_Width6", 4, 6},
+	}
+
+	for _, sz := range sizes {
+		b.Run(sz.name, func(b *testing.B) {
+			setA := makeBenchmarkTree(POSTORDER, "setA", sz.depth, sz.width)
+			setB := makeBenchmarkTree(POSTORDER, "setB", sz.depth, sz.width)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = setA.SetMinus(setB)
+			}
+		})
+	}
+
+	b.Run("HighOverlap_Medium", func(b *testing.B) {
+		setA := makeBenchmarkTree(POSTORDER, "shared", 3, 5)
+		setB := makeBenchmarkTree(POSTORDER, "shared", 3, 5)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = setA.SetMinus(setB)
+		}
+	})
+}
