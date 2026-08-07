@@ -1113,6 +1113,8 @@ type BottomUpMutatorContext interface {
 	// Usage is only allowed in mutators before the pre-partial marker.
 	// This should be a noop in full analysis.
 	AppendMandatoryAnalysisTargets(targets []string)
+
+	GetPartialAnalysisTargets() []string
 }
 
 // A Mutator function is called for each Module, and can modify properties on the modules.
@@ -1440,6 +1442,10 @@ func (mctx *mutatorContext) AppendMandatoryAnalysisTargets(targets []string) {
 		panic("Adding mandatory analysis targets not allowed after partial marker mutator")
 	}
 	mctx.newMandatoryAnalysisTargets = append(mctx.newMandatoryAnalysisTargets, targets...)
+}
+
+func (mctx *mutatorContext) GetPartialAnalysisTargets() []string {
+	return mctx.context.GetPartialAnalysisTargets()
 }
 
 // SimpleName is an embeddable object to implement the ModuleContext.Name method using a property
