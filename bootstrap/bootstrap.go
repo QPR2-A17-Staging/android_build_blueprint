@@ -67,6 +67,7 @@ var (
 			CommandDeps: []string{"$compileCmd", "${toybox}"},
 			Description: "compile $out",
 			Restat:      true,
+			Remote:      blueprint.RemoteEnabledDevBuilds,
 		},
 		"pkgPath", "importcfg", "embedFlags")
 
@@ -78,6 +79,7 @@ var (
 			CommandDeps: []string{"$linkCmd", "${toybox}"},
 			Description: "link $out",
 			Restat:      true,
+			Remote:      blueprint.RemoteEnabledDevBuilds,
 		},
 		"importcfg")
 
