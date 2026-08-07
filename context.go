@@ -561,6 +561,8 @@ func (c *Context) createVariantOnDemand(group *moduleGroup, onDemandVariants var
 		typeName:                 group.coreModuleInfo.typeName,
 		group:                    group,
 		createdOnDemand:          true,
+		startedMutator:           -1,
+		finishedMutator:          -1,
 		requestedOnDemandVariant: onDemandVariants,
 		relBlueprintsFile:        group.coreModuleInfo.relBlueprintsFile,
 		pos:                      group.coreModuleInfo.pos,
@@ -2793,7 +2795,6 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 		if variantOnDemand, errs := c.loadOrCreateVariantOnDemand(config, module, depTag, possibleDeps, newVariantBeforeTransitions, requestedVariations, far, moduleOutgoingTransitionInfos, skipTransitions); variantOnDemand != nil {
 			foundDep = c.createVariantOnDemand(possibleDeps, variantOnDemand.requestedOnDemandVariant.clone())
 			foundDep.requestedOnDemandTransitionInfos = slices.Clone(variantOnDemand.requestedOnDemandTransitionInfos)
-			foundDep.finishedMutator = mutatorIndex
 			newVariant = variantOnDemand.requestedOnDemandVariant.clone()
 		} else {
 			return nil, newVariant, errs
