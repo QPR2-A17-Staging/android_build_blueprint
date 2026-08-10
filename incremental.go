@@ -97,6 +97,89 @@ type SingletonActionCachedData struct {
 	NinjaFileDeps            []string
 }
 
+const maxChunkSize = 32 << 20 // 32 MB
+var chunkMagic = []byte("CHUNKS\x01")
+
+func makeChunkKey(key []byte, chunkIndex int) []byte {
+	chunkKey := make([]byte, len(key)+4)
+	copy(chunkKey, key)
+	binary.LittleEndian.PutUint32(chunkKey[len(key):], uint32(chunkIndex))
+	return chunkKey
+}
+
+func isChunkManifest(v []byte) bool {
+	return len(v) == len(chunkMagic)+8+4 && bytes.HasPrefix(v, chunkMagic)
+}
+
+func parseChunkManifest(v []byte) (totalSize uint64, numChunks uint32, err error) {
+	if !isChunkManifest(v) {
+		return 0, 0, fmt.Errorf("invalid chunk manifest")
+	}
+	offset := len(chunkMagic)
+	totalSize = binary.LittleEndian.Uint64(v[offset : offset+8])
+	offset += 8
+	numChunks = binary.LittleEndian.Uint32(v[offset : offset+4])
+	return totalSize, numChunks, nil
+}
+
+func putChunked(db dbtools.KeyValueStore, key []byte, val []byte) error {
+	if len(val) <= maxChunkSize {
+		return db.Put(key, val)
+	}
+
+	totalSize := len(val)
+	numChunks := (totalSize + maxChunkSize - 1) / maxChunkSize
+
+	for i := 0; i < numChunks; i++ {
+		start := i * maxChunkSize
+		end := start + maxChunkSize
+		if end > totalSize {
+			end = totalSize
+		}
+		chunkKey := makeChunkKey(key, i)
+		if err := db.Put(chunkKey, val[start:end]); err != nil {
+			return fmt.Errorf("failed to write chunk %d/%d (size %d bytes): %w", i, numChunks, end-start, err)
+		}
+	}
+
+	manifest := make([]byte, 0, len(chunkMagic)+8+4)
+	manifest = append(manifest, chunkMagic...)
+	manifest = binary.LittleEndian.AppendUint64(manifest, uint64(totalSize))
+	manifest = binary.LittleEndian.AppendUint32(manifest, uint32(numChunks))
+
+	return db.Put(key, manifest)
+}
+
+func getChunked(db dbtools.KeyValueStore, key []byte) ([]byte, error) {
+	v, err := db.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, nil
+	}
+	if isChunkManifest(v) {
+		totalSize, numChunks, err := parseChunkManifest(v)
+		if err != nil {
+			return nil, err
+		}
+		fullData := make([]byte, 0, totalSize)
+		for i := 0; i < int(numChunks); i++ {
+			chunkKey := makeChunkKey(key, i)
+			chunkVal, err := db.Get(chunkKey)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read chunk %d/%d: %w", i, numChunks, err)
+			}
+			if chunkVal == nil {
+				return nil, fmt.Errorf("missing chunk %d/%d for key %v", i, numChunks, key)
+			}
+			fullData = append(fullData, chunkVal...)
+		}
+		return fullData, nil
+	}
+	return v, nil
+}
+
 // A dbWriteRequest is passed to providerDbWriter() through writerCh to write a key-value pair to a database.
 type dbWriteRequest struct {
 	key   proptools.Hash
@@ -166,7 +249,7 @@ func (b *KeyValueStoreCache) handleDbWriteRequest(req dbWriteRequest) {
 		return
 	}
 	b.hashesInProviderDb[req.key] = struct{}{}
-	err := b.providerDb.Put(req.key.Bytes(), req.value.Bytes())
+	err := putChunked(b.providerDb, req.key.Bytes(), req.value.Bytes())
 	if err != nil {
 		panic(err)
 	}
@@ -229,7 +312,7 @@ func (b *KeyValueStoreCache) readModuleBuildAction(ctx gobtools.EncContext, key 
 }
 
 func (b *KeyValueStoreCache) readNinjaStatements(key *DataCacheKey) ([]byte, error) {
-	return b.ninjaDb.Get(key.bytes())
+	return getChunked(b.ninjaDb, key.bytes())
 }
 
 func (b *KeyValueStoreCache) readSingletonBuildAction(ctx gobtools.EncContext, key *DataCacheKey) (*SingletonActionCachedData, error) {
@@ -276,7 +359,7 @@ func (b *KeyValueStoreCache) readProvider(ctx gobtools.EncContext, hash proptool
 }
 
 func read(ctx gobtools.EncContext, db dbtools.KeyValueStore, key []byte, ret gobtools.CustomDec) (bool, error) {
-	v, err := db.Get(key)
+	v, err := getChunked(db, key)
 	if err != nil {
 		return false, err
 	}
@@ -315,7 +398,7 @@ func (b *KeyValueStoreCache) writeProvider(ctx gobtools.EncContext, hash proptoo
 }
 
 func (b *KeyValueStoreCache) writeNinjaStatements(key *DataCacheKey, data []byte) error {
-	return b.ninjaDb.Put(key.bytes(), data)
+	return putChunked(b.ninjaDb, key.bytes(), data)
 }
 
 // write encodes data to a byte buffer, and then sends a write request to the providerDbWriter goroutine to write it to the
@@ -329,7 +412,7 @@ func (b *KeyValueStoreCache) write(ctx gobtools.EncContext, db dbtools.KeyValueS
 	if err != nil {
 		return err
 	}
-	return db.Put(key, buf.Bytes())
+	return putChunked(db, key, buf.Bytes())
 }
 
 // @auto-generate: gob
