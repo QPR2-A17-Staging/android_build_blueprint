@@ -288,6 +288,34 @@ func TestAddExactDependencyIf(t *testing.T) {
 	})
 }
 
+func TestAddDependenciesWithPredicate(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("test", newModuleCtxTestModule)
+	predicateCalled := false
+	depsMutator := func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "foo" {
+			mctx.AddDependenciesWithPredicate([]string{"test"}, nil, func(from Module, to Module) bool {
+				predicateCalled = true
+				return to.Name() == "bar"
+			})
+		}
+	}
+	ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+	runModuleCtxTest(t, ctx)
+
+	if !predicateCalled {
+		t.Errorf("expected predicate to be called")
+	}
+
+	foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
+	bar := ctx.moduleGroupFromName("bar", nil).moduleByVariantName("")
+
+	if g, w := foo.forwardDeps, []*moduleInfo{bar}; !reflect.DeepEqual(g, w) {
+		t.Fatalf("expected foo deps to be %q, got %q", w, g)
+	}
+}
+
 type mockDifferentTransitionMutator struct {
 	mockTransitionMutator
 }
