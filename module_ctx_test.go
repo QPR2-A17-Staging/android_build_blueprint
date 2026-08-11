@@ -292,13 +292,13 @@ func TestAddExactDependencyIf(t *testing.T) {
 	})
 }
 
-func TestAddDependenciesWithPredicate(t *testing.T) {
+func TestAddDependenciesIgnoringNamespacesIf(t *testing.T) {
 	ctx := NewContext()
 	ctx.RegisterModuleType("test", newModuleCtxTestModule)
 	predicateCalled := false
 	depsMutator := func(mctx BottomUpMutatorContext) {
 		if mctx.ModuleName() == "foo" {
-			mctx.AddDependenciesWithPredicate([]string{"test"}, nil, func(from Module, to Module) bool {
+			mctx.AddDependenciesIgnoringNamespacesIf([]string{"test"}, nil, func(from Module, to Module) bool {
 				predicateCalled = true
 				return to.Name() == "bar" || to.Name() == "bar_other"
 			})

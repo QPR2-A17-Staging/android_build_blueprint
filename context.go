@@ -650,6 +650,7 @@ func (c *Context) rerunMutatorsOnVariantOnDemand(newmodule *moduleInfo, fromMuta
 type moduleInfo struct {
 	// set during Parse
 	typeName          string
+	baseTypeName      string
 	factory           ModuleFactory
 	relBlueprintsFile string
 	pos               scanner.Position
@@ -1666,7 +1667,7 @@ func (c *Context) ParseFileList(rootDir string, filePaths []string,
 
 		addedCh := make(chan struct{})
 
-		var scopedModuleFactories map[string]ModuleFactory
+		var scopedModuleFactories map[string]scopedModuleFactory
 
 		var addModule func(module *moduleInfo) []error
 		addModule = func(module *moduleInfo) []error {
@@ -2364,11 +2365,16 @@ func newModule(factory ModuleFactory) *moduleInfo {
 }
 
 func processModuleDef(moduleDef *parser.Module,
-	relBlueprintsFile string, moduleFactories, scopedModuleFactories map[string]ModuleFactory, ignoreUnknownModuleTypes bool) (*moduleInfo, []error) {
+	relBlueprintsFile string, moduleFactories map[string]ModuleFactory, scopedModuleFactories map[string]scopedModuleFactory, ignoreUnknownModuleTypes bool) (*moduleInfo, []error) {
 
+	var baseTypeName string
 	factory, ok := moduleFactories[moduleDef.Type]
 	if !ok && scopedModuleFactories != nil {
-		factory, ok = scopedModuleFactories[moduleDef.Type]
+		if scoped, exists := scopedModuleFactories[moduleDef.Type]; exists {
+			factory = scoped.factory
+			baseTypeName = scoped.baseTypeName
+			ok = true
+		}
 	}
 	if !ok {
 		if ignoreUnknownModuleTypes {
@@ -2385,6 +2391,7 @@ func processModuleDef(moduleDef *parser.Module,
 
 	module := newModule(factory)
 	module.typeName = moduleDef.Type
+	module.baseTypeName = baseTypeName
 
 	module.relBlueprintsFile = relBlueprintsFile
 
@@ -2442,6 +2449,9 @@ func (c *Context) addModule(module *moduleInfo, createdByMutator bool) []error {
 
 	c.moduleGroups = append(c.moduleGroups, group)
 	c.modulesByType[module.typeName] = append(c.modulesByType[module.typeName], group)
+	if module.baseTypeName != "" && module.baseTypeName != module.typeName {
+		c.modulesByType[module.baseTypeName] = append(c.modulesByType[module.baseTypeName], group)
+	}
 
 	return nil
 }
@@ -2818,6 +2828,16 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 		return nil, c.discoveredMissingDependencies(module, depName, variationMap{})
 	}
 
+	return c.addVariationDependencyOnGroup(module, mutator, config, variations, tag, possibleDeps, far, predicate, skipTransitions)
+}
+
+func (c *Context) addVariationDependencyOnGroup(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
+	tag DependencyTag, possibleDeps *moduleGroup, far bool, predicate AddDependencyPredicate, skipTransitions bool) (*moduleInfo, []error) {
+	if _, ok := tag.(BaseDependencyTag); ok {
+		panic("BaseDependencyTag is not allowed to be used directly!")
+	}
+
+	depName := possibleDeps.name
 	foundDep, newVariant, errs := c.findVariant(config, module, tag, possibleDeps, variations, far, skipTransitions, mutator.index)
 	if errs != nil {
 		return nil, errs
