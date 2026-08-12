@@ -2828,11 +2828,11 @@ func (c *Context) addVariationDependency(module *moduleInfo, mutator *mutatorInf
 		return nil, c.discoveredMissingDependencies(module, depName, variationMap{})
 	}
 
-	return c.addVariationDependencyOnGroup(module, mutator, config, variations, tag, possibleDeps, far, predicate, skipTransitions)
+	return c.addVariationDependencyOnGroup(module, mutator, config, variations, tag, possibleDeps, far, predicate, skipTransitions, false)
 }
 
 func (c *Context) addVariationDependencyOnGroup(module *moduleInfo, mutator *mutatorInfo, config any, variations []Variation,
-	tag DependencyTag, possibleDeps *moduleGroup, far bool, predicate AddDependencyPredicate, skipTransitions bool) (*moduleInfo, []error) {
+	tag DependencyTag, possibleDeps *moduleGroup, far bool, predicate AddDependencyPredicate, skipTransitions bool, ignoreMissingVariant bool) (*moduleInfo, []error) {
 	if _, ok := tag.(BaseDependencyTag); ok {
 		panic("BaseDependencyTag is not allowed to be used directly!")
 	}
@@ -2844,6 +2844,9 @@ func (c *Context) addVariationDependencyOnGroup(module *moduleInfo, mutator *mut
 	}
 
 	if foundDep == nil {
+		if ignoreMissingVariant {
+			return nil, nil
+		}
 		if c.allowMissingDependencies {
 			// Allow missing variants.
 			return nil, c.discoveredMissingDependencies(module, depName, newVariant)

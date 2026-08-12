@@ -321,6 +321,37 @@ func TestAddDependenciesIgnoringNamespacesIf(t *testing.T) {
 	}
 }
 
+func TestAddFarVariationDependenciesIgnoringNamespacesIf(t *testing.T) {
+	ctx := NewContext()
+	ctx.RegisterModuleType("test", newModuleCtxTestModule)
+	ctx.RegisterTransitionMutator("trans", mockDifferentTransitionMutator{})
+	predicateCalled := false
+	depsMutator := func(mctx BottomUpMutatorContext) {
+		if mctx.ModuleName() == "foo" {
+			mctx.AddFarVariationDependenciesIgnoringNamespacesIf([]Variation{
+				{Mutator: "trans", Variation: "bar_variant"},
+			}, []string{"test"}, nil, func(from Module, to Module) bool {
+				predicateCalled = true
+				return to.Name() == "bar"
+			})
+		}
+	}
+	ctx.RegisterBottomUpMutator("deps", depsMutator)
+
+	runModuleCtxTest(t, ctx)
+
+	if !predicateCalled {
+		t.Errorf("expected predicate to be called")
+	}
+
+	foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("foo_variant")
+	bar := ctx.moduleGroupFromName("bar", nil).moduleByVariantName("bar_variant")
+
+	if g, w := foo.forwardDeps, []*moduleInfo{bar}; !reflect.DeepEqual(g, w) {
+		t.Fatalf("expected foo deps to be %q, got %q", w, g)
+	}
+}
+
 type mockDifferentTransitionMutator struct {
 	mockTransitionMutator
 }
