@@ -170,6 +170,7 @@ type Context struct {
 	moduleFactories     map[string]ModuleFactory
 	nameInterface       NameInterface
 	moduleGroups        []*moduleGroup
+	modulesByType       map[string][]*moduleGroup
 	singletonInfo       []*singletonInfo
 	mutatorInfo         []*mutatorInfo
 	variantMutatorNames []string
@@ -1016,6 +1017,7 @@ func newContext() *Context {
 		Context:               context.Background(),
 		EventHandler:          &eventHandler,
 		moduleFactories:       make(map[string]ModuleFactory),
+		modulesByType:         make(map[string][]*moduleGroup),
 		nameInterface:         NewSimpleNameInterface(),
 		fs:                    pathtools.OsFs,
 		includeTags:           &IncludeTags{},
@@ -2438,6 +2440,7 @@ func (c *Context) addModule(module *moduleInfo, createdByMutator bool) []error {
 	group.namespace = namespace
 
 	c.moduleGroups = append(c.moduleGroups, group)
+	c.modulesByType[module.typeName] = append(c.modulesByType[module.typeName], group)
 
 	return nil
 }

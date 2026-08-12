@@ -1042,6 +1042,11 @@ type BottomUpMutatorContext interface {
 	// This is experimental, and might be removed in the future.
 	AddExactDependencyIf(module Module, tag DependencyTag, predicate AddDependencyPredicate, name ...string) []ModuleProxy
 
+	// AddDependenciesWithPredicate adds dependencies from the current module to all modules
+	// of the specified moduleTypes that satisfy the given predicate.
+	// If predicate is nil, all modules of the given types are added.
+	AddDependenciesWithPredicate(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy
+
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
 	// correctly for all future mutator passes.  All reverse dependencies for a destination module are
@@ -1226,6 +1231,19 @@ func (mctx *mutatorContext) AddExactDependencyIf(module Module, tag DependencyTa
 		depInfos = append(depInfos, ModuleProxy{finalDepInfo})
 	}
 	return depInfos
+}
+
+func (mctx *mutatorContext) AddDependenciesWithPredicate(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
+	var names []string
+	for _, moduleType := range moduleTypes {
+		for _, group := range mctx.context.modulesByType[moduleType] {
+			if group.name == mctx.ModuleName() {
+				continue
+			}
+			names = append(names, group.name)
+		}
+	}
+	return mctx.AddExactDependencyIf(mctx.Module(), tag, predicate, names...)
 }
 
 func (m *mutatorContext) AddReverseDependency(module Module, tag DependencyTag, name string) {
