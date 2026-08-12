@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/blueprint/bpmodify"
+	"github.com/google/blueprint/dbtools"
 	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/proptools"
 )
@@ -1202,5 +1203,30 @@ func TestAddNinjaFileDepsCachingAndRestoring(t *testing.T) {
 	}
 	if !slices.Contains(deps, "test_ninja_file_dep_from_singleton") {
 		t.Errorf("expected restored deps to contain 'test_ninja_file_dep_from_singleton', got %v", deps)
+	}
+}
+
+func TestKeyValueStoreChunking(t *testing.T) {
+	db := &dbtools.InMemKeyValueStore{}
+	key := []byte("large_key")
+
+	// Create data larger than maxChunkSize (e.g. 70 MB to create 3 chunks)
+	largeData := make([]byte, 70<<20)
+	for i := range largeData {
+		largeData[i] = byte(i % 251)
+	}
+
+	err := putChunked(db, key, largeData)
+	if err != nil {
+		t.Fatalf("putChunked failed: %v", err)
+	}
+
+	restored, err := getChunked(db, key)
+	if err != nil {
+		t.Fatalf("getChunked failed: %v", err)
+	}
+
+	if !bytes.Equal(largeData, restored) {
+		t.Fatalf("restored chunked data does not match original data (len %d vs %d)", len(restored), len(largeData))
 	}
 }
