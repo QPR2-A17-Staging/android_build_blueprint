@@ -1179,6 +1179,7 @@ func (c *Context) SetIncrementalDebugFile(file string) {
 }
 
 func (c *Context) SetPartialAnalysisTargets(targets string) {
+	c.partialAnalysisTargets = nil
 	rawSlice := strings.Split(strings.TrimSpace(targets), ",")
 	for _, item := range rawSlice {
 		cleanItem := strings.TrimSpace(item)
