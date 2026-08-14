@@ -66,6 +66,10 @@ func runModuleCtxTestWithFailures(t *testing.T, ctx *Context, expectedErr string
 		test {
 			name: "bar",
 		}
+
+		test {
+			name: "bar_other",
+		}
 	`
 
 	mockFS := map[string][]byte{
@@ -296,7 +300,7 @@ func TestAddDependenciesWithPredicate(t *testing.T) {
 		if mctx.ModuleName() == "foo" {
 			mctx.AddDependenciesWithPredicate([]string{"test"}, nil, func(from Module, to Module) bool {
 				predicateCalled = true
-				return to.Name() == "bar"
+				return to.Name() == "bar" || to.Name() == "bar_other"
 			})
 		}
 	}
@@ -310,8 +314,9 @@ func TestAddDependenciesWithPredicate(t *testing.T) {
 
 	foo := ctx.moduleGroupFromName("foo", nil).moduleByVariantName("")
 	bar := ctx.moduleGroupFromName("bar", nil).moduleByVariantName("")
+	barOther := ctx.moduleGroupFromName("bar_other", nil).moduleByVariantName("")
 
-	if g, w := foo.forwardDeps, []*moduleInfo{bar}; !reflect.DeepEqual(g, w) {
+	if g, w := foo.forwardDeps, []*moduleInfo{bar, barOther}; !reflect.DeepEqual(g, w) {
 		t.Fatalf("expected foo deps to be %q, got %q", w, g)
 	}
 }
