@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"path/filepath"
 	"unsafe"
 
@@ -35,17 +36,49 @@ import (
 
 const moduleActionsDbName = "module_actions.db"
 const singletonActionsDbName = "singleton_actions.db"
-const providersDbName = "providers.db"
 const referencesDbName = "references.db"
-const ninjaDbName = "ninja.db"
+const ninjaDbShardCount = 10
+const providerDbShardCount = 10
 
-var IncrementalInfoDbNames = []string{
+func ninjaDbShardName(i int) string {
+	return fmt.Sprintf("ninja.%d.db", i)
+}
+
+func getNinjaDbShardNames() []string {
+	names := make([]string, ninjaDbShardCount)
+	for i := 0; i < ninjaDbShardCount; i++ {
+		names[i] = ninjaDbShardName(i)
+	}
+	return names
+}
+
+func getNinjaShardIndex(key *DataCacheKey) int {
+	hasher := fnv.New64a()
+	_, _ = hasher.Write(key.bytes())
+	return int(hasher.Sum64() % uint64(ninjaDbShardCount))
+}
+
+func providerDbShardName(i int) string {
+	return fmt.Sprintf("providers.%d.db", i)
+}
+
+func getProviderDbShardNames() []string {
+	names := make([]string, providerDbShardCount)
+	for i := 0; i < providerDbShardCount; i++ {
+		names[i] = providerDbShardName(i)
+	}
+	return names
+}
+
+func getProviderShardIndex(hash proptools.Hash) int {
+	return int(hash[0] % uint64(providerDbShardCount))
+}
+
+var IncrementalInfoDbNames = append(append([]string{
 	moduleActionsDbName,
 	singletonActionsDbName,
-	providersDbName,
 	referencesDbName,
-	ninjaDbName,
-}
+}, getProviderDbShardNames()...), getNinjaDbShardNames()...)
 
 // @auto-generate: gob
 type DataCacheKey struct {
@@ -180,7 +213,7 @@ func getChunked(db dbtools.KeyValueStore, key []byte) ([]byte, error) {
 	return v, nil
 }
 
-// A dbWriteRequest is passed to providerDbWriter() through writerCh to write a key-value pair to a database.
+// A dbWriteRequest is passed to providerDbWriters() through providerWriterChs to write a key-value pair to a database.
 type dbWriteRequest struct {
 	key   proptools.Hash
 	value *bytes.Buffer
@@ -190,66 +223,91 @@ type KeyValueStoreCache struct {
 	moduleActionsDb    dbtools.KeyValueStore
 	singletonActionsDb dbtools.KeyValueStore
 	// Use a separate DB for providers so that we only read them when necessary.
-	providerDb   dbtools.KeyValueStore
+	providerDbs  []dbtools.KeyValueStore
 	referencesDb dbtools.KeyValueStore
-	ninjaDb      dbtools.KeyValueStore
+	ninjaDbs     []dbtools.KeyValueStore
 
-	writerCh   chan dbWriteRequest
-	writerDone chan bool
+	providerWriterChs   []chan dbWriteRequest
+	providerWriterDones []chan bool
 
-	hashesInProviderDb   map[proptools.Hash]struct{}
+	hashesInProviderDbs  []map[proptools.Hash]struct{}
 	cachedProviderHashes syncmap.SyncMap[proptools.Hash, CachedProvider]
 }
 
 var bufferPool = pool.New[bytes.Buffer]()
 
+func (b *KeyValueStoreCache) initProviderHashes() {
+	b.hashesInProviderDbs = make([]map[proptools.Hash]struct{}, providerDbShardCount)
+	for i := 0; i < providerDbShardCount; i++ {
+		b.hashesInProviderDbs[i] = make(map[proptools.Hash]struct{})
+	}
+}
+
 func (b *KeyValueStoreCache) openForTests() error {
-	b.hashesInProviderDb = make(map[proptools.Hash]struct{})
-	b.providerDbWriter()
+	b.initProviderHashes()
+	b.providerDbWriters()
 	b.moduleActionsDb = &dbtools.InMemKeyValueStore{}
 	b.singletonActionsDb = &dbtools.InMemKeyValueStore{}
-	b.providerDb = &dbtools.InMemKeyValueStore{}
+	b.providerDbs = make([]dbtools.KeyValueStore, providerDbShardCount)
+	for i := 0; i < providerDbShardCount; i++ {
+		b.providerDbs[i] = &dbtools.InMemKeyValueStore{}
+	}
 	b.referencesDb = &dbtools.InMemKeyValueStore{}
-	b.ninjaDb = &dbtools.InMemKeyValueStore{}
+	b.ninjaDbs = make([]dbtools.KeyValueStore, ninjaDbShardCount)
+	for i := 0; i < ninjaDbShardCount; i++ {
+		b.ninjaDbs[i] = &dbtools.InMemKeyValueStore{}
+	}
 	return nil
 }
 
 func (b *KeyValueStoreCache) open(dbPath string) error {
-	b.hashesInProviderDb = make(map[proptools.Hash]struct{})
-	b.providerDbWriter()
-	return errors.Join(
+	b.initProviderHashes()
+	b.providerDbWriters()
+	b.providerDbs = make([]dbtools.KeyValueStore, providerDbShardCount)
+	b.ninjaDbs = make([]dbtools.KeyValueStore, ninjaDbShardCount)
+	openErrs := []error{
 		openDb(dbPath, moduleActionsDbName, &b.moduleActionsDb),
 		openDb(dbPath, singletonActionsDbName, &b.singletonActionsDb),
-		openDb(dbPath, providersDbName, &b.providerDb),
 		openDb(dbPath, referencesDbName, &b.referencesDb),
-		openDb(dbPath, ninjaDbName, &b.ninjaDb),
-	)
+	}
+	for i := 0; i < providerDbShardCount; i++ {
+		openErrs = append(openErrs, openDb(dbPath, providerDbShardName(i), &b.providerDbs[i]))
+	}
+	for i := 0; i < ninjaDbShardCount; i++ {
+		openErrs = append(openErrs, openDb(dbPath, ninjaDbShardName(i), &b.ninjaDbs[i]))
+	}
+	return errors.Join(openErrs...)
 }
 
-// providerDbWriter starts a background goroutine that takes write requests from
-// b.writerCh and writes them to the database.  It avoids lock contention
-// on the database by moving all writes into a single goroutine, and verifies
+// providerDbWriters starts background goroutines that take write requests from
+// b.providerWriterChs and write them to the database.  It avoids lock contention
+// on the databases by running a dedicated writer goroutine per shard, and verifies
 // that a given provider hash is only written once.
-func (b *KeyValueStoreCache) providerDbWriter() {
-	b.writerCh = make(chan dbWriteRequest, 1000)
-	b.writerDone = make(chan bool)
-	go func() {
-		defer close(b.writerDone)
-		for req := range b.writerCh {
-			b.handleDbWriteRequest(req)
-		}
-	}()
+func (b *KeyValueStoreCache) providerDbWriters() {
+	b.providerWriterChs = make([]chan dbWriteRequest, providerDbShardCount)
+	b.providerWriterDones = make([]chan bool, providerDbShardCount)
+	for i := 0; i < providerDbShardCount; i++ {
+		shardIdx := i
+		b.providerWriterChs[shardIdx] = make(chan dbWriteRequest, 1000)
+		b.providerWriterDones[shardIdx] = make(chan bool)
+		go func() {
+			defer close(b.providerWriterDones[shardIdx])
+			for req := range b.providerWriterChs[shardIdx] {
+				b.handleDbWriteRequest(shardIdx, req)
+			}
+		}()
+	}
 }
 
-func (b *KeyValueStoreCache) handleDbWriteRequest(req dbWriteRequest) {
+func (b *KeyValueStoreCache) handleDbWriteRequest(shardIdx int, req dbWriteRequest) {
 	// The request contains a buffer in req.value that should be returned to the pool.
 	defer bufferPool.Put(req.value)
 
-	if _, stored := b.hashesInProviderDb[req.key]; stored {
+	if _, stored := b.hashesInProviderDbs[shardIdx][req.key]; stored {
 		return
 	}
-	b.hashesInProviderDb[req.key] = struct{}{}
-	err := putChunked(b.providerDb, req.key.Bytes(), req.value.Bytes())
+	b.hashesInProviderDbs[shardIdx][req.key] = struct{}{}
+	err := putChunked(b.providerDbs[shardIdx], req.key.Bytes(), req.value.Bytes())
 	if err != nil {
 		panic(err)
 	}
@@ -268,37 +326,61 @@ func openDb(dbPath string, dbName string, dbToOpen *dbtools.KeyValueStore) error
 }
 
 func (b *KeyValueStoreCache) flush() {
-	// Close the writerCh.  Any calls to write() concurrent with the call to flush() may panic.
-	close(b.writerCh)
-	// Wait for the providerDbWriter goroutine to finish.
-	<-b.writerDone
-	// Restart the providerDbWriter goroutine
-	b.providerDbWriter()
+	// Close the providerWriterChs.  Any calls to write() concurrent with the call to flush() may panic.
+	for _, ch := range b.providerWriterChs {
+		close(ch)
+	}
+	// Wait for the providerDbWriters goroutines to finish.
+	for _, done := range b.providerWriterDones {
+		<-done
+	}
+	// Restart the providerDbWriters goroutines
+	b.providerDbWriters()
 }
 
 func (b *KeyValueStoreCache) close() error {
-	// Close the writerCh.  Any calls to write() after this will panic.
-	close(b.writerCh)
-	// Wait for the providerDbWriter goroutine to finish.
-	<-b.writerDone
-	return errors.Join(
+	// Close the providerWriterChs.  Any calls to write() after this will panic.
+	for _, ch := range b.providerWriterChs {
+		close(ch)
+	}
+	// Wait for the providerDbWriters goroutines to finish.
+	for _, done := range b.providerWriterDones {
+		<-done
+	}
+	closeErrs := []error{
 		b.moduleActionsDb.Close(),
 		b.singletonActionsDb.Close(),
-		b.providerDb.Close(),
 		b.referencesDb.Close(),
-		b.ninjaDb.Close())
+	}
+	for _, db := range b.providerDbs {
+		if db != nil {
+			closeErrs = append(closeErrs, db.Close())
+		}
+	}
+	for _, db := range b.ninjaDbs {
+		if db != nil {
+			closeErrs = append(closeErrs, db.Close())
+		}
+	}
+	return errors.Join(closeErrs...)
 }
 
 func (b *KeyValueStoreCache) reset(c *Context, dbPath string) error {
 	c.BeginEvent("reset_build_action_cache")
 	defer c.EndEvent("reset_build_action_cache")
 
-	return errors.Join(
+	removeErrs := []error{
 		c.fs.Remove(filepath.Join(dbPath, moduleActionsDbName)),
 		c.fs.Remove(filepath.Join(dbPath, singletonActionsDbName)),
-		c.fs.Remove(filepath.Join(dbPath, providersDbName)),
 		c.fs.Remove(filepath.Join(dbPath, referencesDbName)),
-		c.fs.Remove(filepath.Join(dbPath, ninjaDbName)))
+	}
+	for i := 0; i < providerDbShardCount; i++ {
+		removeErrs = append(removeErrs, c.fs.Remove(filepath.Join(dbPath, providerDbShardName(i))))
+	}
+	for i := 0; i < ninjaDbShardCount; i++ {
+		removeErrs = append(removeErrs, c.fs.Remove(filepath.Join(dbPath, ninjaDbShardName(i))))
+	}
+	return errors.Join(removeErrs...)
 }
 
 func (b *KeyValueStoreCache) readModuleBuildAction(ctx gobtools.EncContext, key *DataCacheKey) (*ModuleActionCachedData, error) {
@@ -312,7 +394,8 @@ func (b *KeyValueStoreCache) readModuleBuildAction(ctx gobtools.EncContext, key 
 }
 
 func (b *KeyValueStoreCache) readNinjaStatements(key *DataCacheKey) ([]byte, error) {
-	return getChunked(b.ninjaDb, key.bytes())
+	shardIdx := getNinjaShardIndex(key)
+	return getChunked(b.ninjaDbs[shardIdx], key.bytes())
 }
 
 func (b *KeyValueStoreCache) readSingletonBuildAction(ctx gobtools.EncContext, key *DataCacheKey) (*SingletonActionCachedData, error) {
@@ -339,8 +422,9 @@ func (b *KeyValueStoreCache) readProvider(ctx gobtools.EncContext, hash proptool
 	}
 
 	// Read from the disk cache.
+	shardIdx := getProviderShardIndex(hash)
 	var ret CachedProvider
-	ok, err := read(ctx, b.providerDb, hash.Bytes(), &ret)
+	ok, err := read(ctx, b.providerDbs[shardIdx], hash.Bytes(), &ret)
 	if err != nil {
 		return CachedProvider{}, err
 	} else if !ok {
@@ -389,8 +473,9 @@ func (b *KeyValueStoreCache) writeProvider(ctx gobtools.EncContext, hash proptoo
 		return err
 	}
 
+	shardIdx := getProviderShardIndex(hash)
 	// The buffer is transferred to the dbWriteRequest, so it must not be returned to the pool.
-	b.writerCh <- dbWriteRequest{
+	b.providerWriterChs[shardIdx] <- dbWriteRequest{
 		key:   hash,
 		value: buf,
 	}
@@ -398,7 +483,8 @@ func (b *KeyValueStoreCache) writeProvider(ctx gobtools.EncContext, hash proptoo
 }
 
 func (b *KeyValueStoreCache) writeNinjaStatements(key *DataCacheKey, data []byte) error {
-	return putChunked(b.ninjaDb, key.bytes(), data)
+	shardIdx := getNinjaShardIndex(key)
+	return putChunked(b.ninjaDbs[shardIdx], key.bytes(), data)
 }
 
 // write encodes data to a byte buffer, and then sends a write request to the providerDbWriter goroutine to write it to the
