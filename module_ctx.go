@@ -1236,12 +1236,16 @@ func (mctx *mutatorContext) AddExactDependencyIf(module Module, tag DependencyTa
 func (mctx *mutatorContext) AddDependenciesWithPredicate(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
 	var names []string
 	for _, moduleType := range moduleTypes {
+		var typeNames []string
 		for _, group := range mctx.context.modulesByType[moduleType] {
 			if group.name == mctx.ModuleName() {
 				continue
 			}
-			names = append(names, group.name)
+			typeNames = append(typeNames, group.name)
 		}
+		// Sort the modules matching module type
+		slices.Sort(typeNames)
+		names = append(names, typeNames...)
 	}
 	return mctx.AddExactDependencyIf(mctx.Module(), tag, predicate, names...)
 }
