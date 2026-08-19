@@ -4727,6 +4727,7 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 	cancelCh <- struct{}{}
 	<-cancelCh
 
+	sort.Strings(deps)
 	return deps, errs
 }
 
