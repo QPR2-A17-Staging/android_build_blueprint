@@ -1359,3 +1359,343 @@ func TestGlobFollowFilterDanglingSymlinks(t *testing.T) {
 		})
 	}
 }
+
+var globBraceTestCases = []globTestCase{
+	// Current directory tests with braces
+	{
+		args: GlobArgs{
+			Pattern:      "*.{ext,nonexist}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"d.ext", "e.ext"},
+		deps:    []string{"."},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "{d,e}.ext",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"d.ext", "e.ext"},
+		deps:    []string{"."},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "{d,e}.{ext,other}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"d.ext", "e.ext"},
+		deps:    []string{"."},
+	},
+
+	// Subdirectory tests with braces
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/*.{ext,other}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"c/f/f.ext", "c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/{f,g}/*.ext",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"c/f/f.ext", "c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/{f,h}/*",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"c/f/f.ext", "c/h/h"},
+		deps:    []string{"c", "c/f", "c/h"},
+	},
+
+	// Recursive tests with braces
+	{
+		args: GlobArgs{
+			Pattern:      "**/*.{ext,other}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"d.ext", "e.ext", "c/f/f.ext", "c/g/g.ext"},
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "**/{a,h}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"a/", "a/a/", "a/a/a", "b/a", "c/h/", "c/h/h"},
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "a/**/{a,b}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"a/a/", "a/b/", "a/a/a", "a/b/b"},
+		deps:    []string{"a", "a/a", "a/b"},
+	},
+
+	// Advanced brace syntax
+	{
+		args: GlobArgs{
+			Pattern:      "c/h/{h,}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"c/h/h", "c/h/"},
+		deps:    []string{"c/h"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/{f,g}.{ext,other}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"c/f/f.ext", "c/g/g.ext"},
+		deps:    []string{"c", "c/f", "c/g", "c/h"},
+	},
+	// Error cases: meta-characters in braces
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/{f*,g}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceMetaErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/{f?,g}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceMetaErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/{f[a-z],g}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceMetaErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/*/{f,{g,h}}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceMetaErr,
+	},
+
+	// Error cases: duplicate elements in braces
+	{
+		args: GlobArgs{
+			Pattern:      "*.{ext,ext}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceDuplicateErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "{d,d}.ext",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceDuplicateErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "c/{f,f}/*.ext",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceDuplicateErr,
+	},
+	// This glob could lead to duplicate matching of abc.
+	// We deny it so that we don't have to do a deduplication
+	// pass later.
+	{
+		args: GlobArgs{
+			Pattern:      "{ab,a}{c,bc}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobBraceDuplicateErr,
+	},
+
+	// ExpandBraces = false should not expand braces
+	{
+		args: GlobArgs{
+			Pattern:      "**/*.{ext,other}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: false,
+		},
+		matches: nil,
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+	},
+
+	// Excludes with ExpandBraces
+	{
+		args: GlobArgs{
+			Pattern:      "**/*.{ext,other}",
+			Excludes:     []string{"c/g/*"},
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: []string{"d.ext", "e.ext", "c/f/f.ext"},
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "**/*.{ext,other}",
+			Excludes:     []string{"**/*.{ext,nonexist}"},
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		matches: nil,
+		deps:    []string{".", "a", "a/a", "a/b", "b", "c", "c/f", "c/g", "c/h"},
+	},
+
+	// Error cases: braces crossing path components
+	{
+		args: GlobArgs{
+			Pattern:      "{a/b,c}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobInvalidBracesErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "a/{b,c/d}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobInvalidBracesErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "**/{a,b/c}/*.rs",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobInvalidBracesErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "a/{b/c}",
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobInvalidBracesErr,
+	},
+	{
+		args: GlobArgs{
+			Pattern:      "**/*",
+			Excludes:     []string{"{a/b,c}"},
+			Follow:       FollowSymlinks,
+			ExpandBraces: true,
+		},
+		err: GlobInvalidBracesErr,
+	},
+}
+
+func TestMockGlobBraces(t *testing.T) {
+	files := []string{
+		"a/a/a",
+		"a/b/b",
+		"b/a",
+		"c/c",
+		"c/f/f.ext",
+		"c/g/g.ext",
+		"c/h/h",
+		"d.ext",
+		"e.ext",
+		".test/a",
+		".testing",
+		".test/.ing",
+	}
+
+	mockFiles := make(map[string][]byte)
+
+	for _, f := range files {
+		mockFiles[f] = nil
+		mockFiles[filepath.Join(pwd, "testdata/glob", f)] = nil
+	}
+
+	mock := MockFs(mockFiles)
+
+	for _, testCase := range globBraceTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, mock, testCase)
+		})
+	}
+}
+
+func TestGlobBraces(t *testing.T) {
+	os.Chdir(filepath.Join(pwd, "testdata/glob"))
+	defer os.Chdir(pwd)
+	for _, testCase := range globBraceTestCases {
+		t.Run(testCase.args.Pattern, func(t *testing.T) {
+			testGlob(t, OsFs, testCase)
+		})
+	}
+}
+
+func TestExpandBracesFunction(t *testing.T) {
+	testCases := []struct {
+		input    string
+		expected []string
+		err      error
+	}{
+		{input: "a{b,c}d", expected: []string{"abd", "acd"}},
+		{input: "a{b,c}{d,e}", expected: []string{"abd", "abe", "acd", "ace"}},
+		{input: "a{,b}c", expected: []string{"ac", "abc"}},
+		{input: "a{b,}c", expected: []string{"abc", "ac"}},
+		{input: "a{b}c", expected: []string{"a{b}c"}},
+		{input: "a{1..5}c", expected: []string{"a{1..5}c"}},
+		{input: "a{}c", expected: []string{"a{}c"}},
+		{input: "a{b,c", expected: []string{"a{b,c"}},
+		{input: "a}b", expected: []string{"a}b"}},
+		{input: "a\\{b,c\\}d", expected: []string{"a\\{b,c\\}d"}},
+		{input: "**/*.{rs,h,md}", expected: []string{"**/*.rs", "**/*.h", "**/*.md"}},
+		{input: "a{b/c,d}", err: GlobInvalidBracesErr},
+		{input: "a{b,c/d}", err: GlobInvalidBracesErr},
+		{input: "{a/b}", err: GlobInvalidBracesErr},
+		{input: "a{b*,c}", err: GlobBraceMetaErr},
+		{input: "a{b?,c}", err: GlobBraceMetaErr},
+		{input: "a{b[0-9],c}", err: GlobBraceMetaErr},
+		{input: "a{b,c{d,e}}f", err: GlobBraceMetaErr},
+		{input: "a{b,b}", err: GlobBraceDuplicateErr},
+		{input: "a{b,c,b}", err: GlobBraceDuplicateErr},
+		{input: "a{,}c", err: GlobBraceDuplicateErr},
+		{input: "{ab,a}{c,bc}", err: GlobBraceDuplicateErr},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.input, func(t *testing.T) {
+			actual, err := expandBraces(tc.input)
+			if err != tc.err {
+				t.Fatalf("expected error %v, got %v", tc.err, err)
+			}
+			if tc.err == nil && !reflect.DeepEqual(actual, tc.expected) {
+				t.Errorf("expected %v, got %v", tc.expected, actual)
+			}
+		})
+	}
+}

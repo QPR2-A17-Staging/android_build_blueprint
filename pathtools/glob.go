@@ -29,6 +29,9 @@ import (
 var GlobMultipleRecursiveErr = errors.New("pattern contains multiple '**'")
 var GlobLastRecursiveErr = errors.New("pattern has '**' as last path element")
 var GlobInvalidRecursiveErr = errors.New("pattern contains other characters between '**' and path separator")
+var GlobInvalidBracesErr = errors.New("brace expansion elements cannot cross path components")
+var GlobBraceMetaErr = errors.New("brace expansion elements cannot contain meta-characters")
+var GlobBraceDuplicateErr = errors.New("brace expansion cannot contain duplicate elements")
 
 // @auto-generate: gob
 type GlobArgs struct {
@@ -36,12 +39,14 @@ type GlobArgs struct {
 	Excludes               []string
 	Follow                 ShouldFollowSymlinks
 	FilterDanglingSymlinks bool
+	ExpandBraces           bool
 }
 
 func (g *GlobArgs) Equal(other GlobArgs) bool {
 	return g.Pattern == other.Pattern &&
 		g.Follow == other.Follow &&
 		g.FilterDanglingSymlinks == other.FilterDanglingSymlinks &&
+		g.ExpandBraces == other.ExpandBraces &&
 		slices.Equal(g.Excludes, other.Excludes)
 }
 
@@ -85,10 +90,33 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 		return GlobResult{}, GlobLastRecursiveErr
 	}
 
-	matches, deps, err := recurseGlob(fs, pattern, false, follow)
+	if args.ExpandBraces {
+		if err := validateBraces(pattern); err != nil {
+			return GlobResult{}, err
+		}
+		for _, exclude := range excludes {
+			if err := validateBraces(exclude); err != nil {
+				return GlobResult{}, err
+			}
+		}
+	}
+
+	matches, deps, err := recurseGlob(fs, pattern, false, follow, args.ExpandBraces)
 
 	if err != nil {
 		return GlobResult{}, err
+	}
+
+	if args.ExpandBraces && len(excludes) > 0 {
+		var expandedExcludes []string
+		for _, e := range excludes {
+			exp, err := expandBraces(e)
+			if err != nil {
+				return GlobResult{}, err
+			}
+			expandedExcludes = append(expandedExcludes, exp...)
+		}
+		excludes = expandedExcludes
 	}
 
 	matches, err = filterExcludes(matches, excludes)
@@ -105,7 +133,7 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 	// But if it didn't have wildcards, and did find a match, no
 	// dependencies were added, so add the match itself to detect when it
 	// is removed.
-	if !isWild(pattern) {
+	if !isWild(pattern, args.ExpandBraces) {
 		deps = append(deps, matches...)
 	}
 
@@ -157,9 +185,9 @@ func glob(fs FileSystem, args GlobArgs) (GlobResult, error) {
 // recurseGlob is a recursive helper function to handle globbing each level of the pattern individually,
 // allowing searched directories to be tracked.  Also handles the recursive glob pattern, **.
 func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
-	follow ShouldFollowSymlinks) (matches, dirs []string, err error) {
+	follow ShouldFollowSymlinks, expandBracesFlag bool) (matches, dirs []string, err error) {
 
-	if !isWild(pattern) {
+	if !isWild(pattern, expandBracesFlag) {
 		// If there are no wilds in the pattern, check whether the file exists or not.
 		// Uses filepath.Glob instead of manually statting to get consistent results.
 		pattern = filepath.Clean(pattern)
@@ -195,7 +223,7 @@ func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
 		return matches, dirs, GlobInvalidRecursiveErr
 	}
 
-	dirMatches, dirs, err := recurseGlob(fs, dir, hasRecursive, follow)
+	dirMatches, dirs, err := recurseGlob(fs, dir, hasRecursive, follow, expandBracesFlag)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -220,14 +248,25 @@ func recurseGlob(fs FileSystem, pattern string, hasRecursive bool,
 				matches = append(matches, recurseDirs...)
 			} else {
 				dirs = append(dirs, m)
-				newMatches, err := fs.glob(filepath.Join(MatchEscape(m), file))
-				if err != nil {
-					return nil, nil, err
+				var expandedFiles []string
+				if expandBracesFlag {
+					expandedFiles, err = expandBraces(file)
+					if err != nil {
+						return nil, nil, err
+					}
+				} else {
+					expandedFiles = []string{file}
 				}
-				if file[0] != '.' {
-					newMatches = filterDotFiles(newMatches)
+				for _, f := range expandedFiles {
+					newMatches, err := fs.glob(filepath.Join(MatchEscape(m), f))
+					if err != nil {
+						return nil, nil, err
+					}
+					if len(f) > 0 && f[0] != '.' {
+						newMatches = filterDotFiles(newMatches)
+					}
+					matches = append(matches, newMatches...)
 				}
-				matches = append(matches, newMatches...)
 			}
 		}
 	}
@@ -254,8 +293,204 @@ func quickSplit(path string) (dir, file string) {
 	return dir, file
 }
 
-func isWild(pattern string) bool {
-	return strings.ContainsAny(pattern, "*?[")
+func isWild(pattern string, expandBraces bool) bool {
+	if strings.ContainsAny(pattern, "*?[") {
+		return true
+	}
+	if expandBraces && hasBraceExpansion(pattern) {
+		return true
+	}
+	return false
+}
+
+func validateBraces(s string) error {
+	i := 0
+	for i < len(s) {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == '{' {
+			openIdx := i
+			depth := 1
+			j := i + 1
+			hasSlash := false
+			hasMeta := false
+			var commaList []int
+			for j < len(s) && depth > 0 {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '/' {
+					hasSlash = true
+				}
+				if s[j] == '*' || s[j] == '?' || s[j] == '[' || s[j] == ']' {
+					hasMeta = true
+				}
+				if s[j] == '{' {
+					hasMeta = true
+					depth++
+				} else if s[j] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				} else if s[j] == ',' && depth == 1 {
+					commaList = append(commaList, j)
+				}
+				j++
+			}
+			if depth == 0 {
+				if hasSlash {
+					return GlobInvalidBracesErr
+				}
+				if len(commaList) > 0 {
+					if hasMeta {
+						return GlobBraceMetaErr
+					}
+					// Check for duplicate elements in this brace group
+					elements := make(map[string]bool, len(commaList)+1)
+					prev := openIdx + 1
+					for _, c := range commaList {
+						elem := s[prev:c]
+						if elements[elem] {
+							return GlobBraceDuplicateErr
+						}
+						elements[elem] = true
+						prev = c + 1
+					}
+					elem := s[prev:j]
+					if elements[elem] {
+						return GlobBraceDuplicateErr
+					}
+				}
+				i = j + 1
+				continue
+			}
+			i = openIdx + 1
+			continue
+		}
+		i++
+	}
+	return nil
+}
+
+func findFirstBrace(s string) (start, end int, commas []int, err error) {
+	i := 0
+	for i < len(s) {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == '{' {
+			openIdx := i
+			depth := 1
+			var commaList []int
+			j := i + 1
+			hasSlash := false
+			hasMeta := false
+			for j < len(s) && depth > 0 {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '/' {
+					hasSlash = true
+				}
+				if s[j] == '*' || s[j] == '?' || s[j] == '[' || s[j] == ']' {
+					hasMeta = true
+				}
+				if s[j] == '{' {
+					hasMeta = true
+					depth++
+				} else if s[j] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				} else if s[j] == ',' && depth == 1 {
+					commaList = append(commaList, j)
+				}
+				j++
+			}
+
+			if depth == 0 {
+				if hasSlash {
+					return -1, -1, nil, GlobInvalidBracesErr
+				}
+				if len(commaList) > 0 {
+					if hasMeta {
+						return -1, -1, nil, GlobBraceMetaErr
+					}
+					return openIdx, j, commaList, nil
+				}
+				i = j + 1
+				continue
+			}
+			i = openIdx + 1
+			continue
+		}
+		i++
+	}
+	return -1, -1, nil, nil
+}
+
+func expandBraces(s string) ([]string, error) {
+	if err := validateBraces(s); err != nil {
+		return nil, err
+	}
+	results, err := expandBracesHelper(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) > 1 {
+		seen := make(map[string]bool, len(results))
+		for _, r := range results {
+			if seen[r] {
+				return nil, GlobBraceDuplicateErr
+			}
+			seen[r] = true
+		}
+	}
+	return results, nil
+}
+
+func expandBracesHelper(s string) ([]string, error) {
+	start, end, commas, err := findFirstBrace(s)
+	if err != nil {
+		return nil, err
+	}
+	if start == -1 {
+		return []string{s}, nil
+	}
+
+	prefix := s[:start]
+	suffix := s[end+1:]
+
+	var elements []string
+	prev := start + 1
+	for _, c := range commas {
+		elements = append(elements, s[prev:c])
+		prev = c + 1
+	}
+	elements = append(elements, s[prev:end])
+
+	var results []string
+	for _, elem := range elements {
+		expanded, err := expandBracesHelper(prefix + elem + suffix)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, expanded...)
+	}
+
+	return results, nil
+}
+
+func hasBraceExpansion(s string) bool {
+	start, _, _, err := findFirstBrace(s)
+	return err != nil || start != -1
 }
 
 // Filters the strings in matches based on the glob patterns in excludes.  Hierarchical (a/*) and
