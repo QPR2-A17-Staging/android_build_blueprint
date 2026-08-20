@@ -1042,10 +1042,15 @@ type BottomUpMutatorContext interface {
 	// This is experimental, and might be removed in the future.
 	AddExactDependencyIf(module Module, tag DependencyTag, predicate AddDependencyPredicate, name ...string) []ModuleProxy
 
-	// AddDependenciesWithPredicate adds dependencies from the current module to all modules
-	// of the specified moduleTypes that satisfy the given predicate.
+	// AddDependenciesIgnoringNamespacesIf adds dependencies from the current module to all modules
+	// of the specified moduleTypes that satisfy the given predicate, searching across all namespaces.
 	// If predicate is nil, all modules of the given types are added.
-	AddDependenciesWithPredicate(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy
+	//
+	// WARNING: This method intentionally bypasses namespace boundaries to discover
+	// candidate modules globally (e.g. for singleton-like certificate/policy collectors). Avoid using
+	// this method unless strictly necessary, as standard module dependencies should always respect
+	// namespaces.
+	AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy
 
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
@@ -1233,21 +1238,65 @@ func (mctx *mutatorContext) AddExactDependencyIf(module Module, tag DependencyTa
 	return depInfos
 }
 
-func (mctx *mutatorContext) AddDependenciesWithPredicate(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
-	var names []string
-	for _, moduleType := range moduleTypes {
-		var typeNames []string
-		for _, group := range mctx.context.modulesByType[moduleType] {
-			if group.name == mctx.ModuleName() {
-				continue
-			}
-			typeNames = append(typeNames, group.name)
+func (mctx *mutatorContext) AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
+	return mctx.addVariationDependenciesIgnoringVisibilityIf(nil, moduleTypes, tag, predicate, false)
+}
+
+func (mctx *mutatorContext) AddFarVariationDependenciesIgnoringVisibilityIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
+	return mctx.addVariationDependenciesIgnoringVisibilityIf(variations, moduleTypes, tag, predicate, true)
+}
+
+func (mctx *mutatorContext) addVariationDependenciesIgnoringVisibilityIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate, far bool) []ModuleProxy {
+	var depInfos []ModuleProxy
+	modInfo := mctx.Module().info()
+
+	var candidateGroups []*moduleGroup
+	if len(moduleTypes) == 0 {
+		candidateGroups = mctx.context.moduleGroups
+	} else {
+		for _, moduleType := range moduleTypes {
+			candidateGroups = append(candidateGroups, mctx.context.modulesByType[moduleType]...)
 		}
-		// Sort the modules matching module type
-		slices.Sort(typeNames)
-		names = append(names, typeNames...)
 	}
-	return mctx.AddExactDependencyIf(mctx.Module(), tag, predicate, names...)
+
+	candidateGroups = append([]*moduleGroup(nil), candidateGroups...)
+	slices.SortFunc(candidateGroups, func(a, b *moduleGroup) int {
+		return strings.Compare(a.name, b.name)
+	})
+
+	for _, group := range candidateGroups {
+		if group.name == mctx.ModuleName() {
+			continue
+		}
+		di, errs := mctx.context.addVariationDependencyOnGroup(modInfo, mctx.mutator, mctx.config, nil, tag, group, false, predicate, true)
+		if len(errs) > 0 {
+			mctx.errs = append(mctx.errs, errs...)
+		}
+		if !mctx.pause(di) {
+			// Pausing not supported by this mutator, new dependencies can't be returned.
+			di = nil
+		}
+		if di != nil && di.createdOnDemand && !predicate(mctx.Module(), di.logicModule) {
+			// Dependency variant exists, but does not match the requested predicate.
+			di = nil
+		}
+		finalDepInfo := di
+		if di != nil && di.createdOnDemand {
+			modInfo.directDeps = append(modInfo.directDeps, depInfo{di.createdOnDemandReplaceWith, tag})
+			modInfo.newOnDemandReverseDeps = append(modInfo.newOnDemandReverseDeps, reverseDep{
+				module: modInfo,
+				dep: depInfo{
+					di.createdOnDemandReplaceWith,
+					tag,
+				},
+			})
+			finalDepInfo = di.createdOnDemandReplaceWith
+		}
+		if finalDepInfo != nil {
+			depInfos = append(depInfos, ModuleProxy{finalDepInfo})
+		}
+	}
+	return depInfos
 }
 
 func (m *mutatorContext) AddReverseDependency(module Module, tag DependencyTag, name string) {
@@ -1508,6 +1557,10 @@ type LoadHookContext interface {
 	// RegisterScopedModuleType creates a new module type that is scoped to the current Blueprints
 	// file.
 	RegisterScopedModuleType(name string, factory ModuleFactory)
+
+	// RegisterScopedModuleTypeWithBase creates a new module type scoped to the current Blueprints
+	// file and records its base module type for indexing in Context.modulesByType.
+	RegisterScopedModuleTypeWithBase(name string, factory ModuleFactory, baseTypeName string)
 }
 
 func (l *loadHookContext) createModule(factory ModuleFactory, typeName, moduleDir string, props ...interface{}) Module {
@@ -1518,6 +1571,11 @@ func (l *loadHookContext) createModule(factory ModuleFactory, typeName, moduleDi
 	module.propertyPos = l.module.propertyPos
 	module.createdBy = l.module
 	module.typeName = typeName
+	if l.scopedModuleFactories != nil && *l.scopedModuleFactories != nil {
+		if scoped, exists := (*l.scopedModuleFactories)[typeName]; exists {
+			module.baseTypeName = scoped.baseTypeName
+		}
+	}
 
 	for _, p := range props {
 		err := proptools.AppendMatchingProperties(module.properties, p, nil)
@@ -1545,6 +1603,15 @@ func (l *loadHookContext) CreateModuleInDirectory(factory ModuleFactory, typeNam
 }
 
 func (l *loadHookContext) RegisterScopedModuleType(name string, factory ModuleFactory) {
+	l.RegisterScopedModuleTypeWithBase(name, factory, "")
+}
+
+type scopedModuleFactory struct {
+	factory      ModuleFactory
+	baseTypeName string
+}
+
+func (l *loadHookContext) RegisterScopedModuleTypeWithBase(name string, factory ModuleFactory, baseTypeName string) {
 	if _, exists := l.context.moduleFactories[name]; exists {
 		panic(fmt.Errorf("A global module type named %q already exists", name))
 	}
@@ -1554,16 +1621,19 @@ func (l *loadHookContext) RegisterScopedModuleType(name string, factory ModuleFa
 	}
 
 	if *l.scopedModuleFactories == nil {
-		*l.scopedModuleFactories = make(map[string]ModuleFactory)
+		*l.scopedModuleFactories = make(map[string]scopedModuleFactory)
 	}
 
-	(*l.scopedModuleFactories)[name] = factory
+	(*l.scopedModuleFactories)[name] = scopedModuleFactory{
+		factory:      factory,
+		baseTypeName: baseTypeName,
+	}
 }
 
 type loadHookContext struct {
 	baseModuleContext
 	newModules            []*moduleInfo
-	scopedModuleFactories *map[string]ModuleFactory
+	scopedModuleFactories *map[string]scopedModuleFactory
 }
 
 type LoadHook func(ctx LoadHookContext)
@@ -1589,7 +1659,7 @@ func AddLoadHookWithPriority(module Module, hook LoadHook, priority int) {
 }
 
 func runAndRemoveLoadHooks(ctx *Context, config interface{}, module *moduleInfo,
-	scopedModuleFactories *map[string]ModuleFactory) (newModules []*moduleInfo, deps []string, errs []error) {
+	scopedModuleFactories *map[string]scopedModuleFactory) (newModules []*moduleInfo, deps []string, errs []error) {
 
 	if hooks := module.logicModule.getAndClearloadHooks(); len(hooks) > 0 {
 		// Sort the hooks by priority.
