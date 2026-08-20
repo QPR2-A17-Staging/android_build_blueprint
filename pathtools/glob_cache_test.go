@@ -32,7 +32,7 @@ func TestEncodeDecodeGlobCache(t *testing.T) {
 			Matches: []string{"a/a.go", "b/b.go"},
 		},
 		{
-			Args:    GlobArgs{Pattern: "*/*.c", Excludes: []string{"*/a.c", "*/b.c"}, FilterDanglingSymlinks: false},
+			Args:    GlobArgs{Pattern: "*/*.c", Excludes: []string{"*/a.c", "*/b.c"}, FilterDanglingSymlinks: false, ExpandBraces: true},
 			Deps:    []string{"c", "d"},
 			Matches: []string{"c/c.c", "d/d.c"},
 		},

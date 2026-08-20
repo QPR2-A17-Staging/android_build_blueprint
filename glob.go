@@ -97,7 +97,8 @@ func (c *Context) WriteGlobFile(finalOutFile string, startTime time.Time) error 
 	}
 	slices.SortFunc(globKeys, func(a, b globKey) int {
 		return cmp.Or(cmp.Compare(a.pattern, b.pattern), cmp.Compare(a.excludes, b.excludes),
-			compareBool(a.follow, b.follow), compareBool(a.filterDanglingSymlinks, b.filterDanglingSymlinks))
+			compareBool(a.follow, b.follow), compareBool(a.filterDanglingSymlinks, b.filterDanglingSymlinks),
+			compareBool(a.expandBraces, b.expandBraces))
 	})
 	globs := make([]pathtools.GlobResult, 0, len(globKeys))
 	for _, key := range globKeys {
@@ -170,10 +171,11 @@ type globKey struct {
 	excludes               string
 	follow                 bool
 	filterDanglingSymlinks bool
+	expandBraces           bool
 }
 
 func (k *globKey) String() string {
-	return fmt.Sprintf("globKey{pattern: %q, excludes: %q, follow: %t, filterDanglingSymlinks: %t}", k.pattern, k.excludes, k.follow, k.filterDanglingSymlinks)
+	return fmt.Sprintf("globKey{pattern: %q, excludes: %q, follow: %t, filterDanglingSymlinks: %t, expandBraces: %t}", k.pattern, k.excludes, k.follow, k.filterDanglingSymlinks, k.expandBraces)
 }
 
 type globsMapEntry struct {
@@ -189,5 +191,6 @@ func globToKey(args pathtools.GlobArgs) globKey {
 		excludes:               strings.Join(args.Excludes, "|"),
 		follow:                 bool(args.Follow),
 		filterDanglingSymlinks: args.FilterDanglingSymlinks,
+		expandBraces:           args.ExpandBraces,
 	}
 }

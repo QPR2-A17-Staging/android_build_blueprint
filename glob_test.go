@@ -85,3 +85,65 @@ func TestFilterDanglingSymlinks(t *testing.T) {
 		t.Error(`expected ["a/a", "a/b", "a/c"], got`, matches2)
 	}
 }
+
+func TestExpandBraces(t *testing.T) {
+	ctx := NewContext()
+	ctx.SetIsUnitTest(true)
+	ctx.MockFileSystem(map[string][]byte{
+		"Android.bp":      nil,
+		"a/foo.rs":        nil,
+		"a/bar.h":         nil,
+		"a/baz.md":        nil,
+		"a/qux.txt":       nil,
+		"b/sub/test.rs":   nil,
+		"b/sub/header.h":  nil,
+		"b/sub/readme.md": nil,
+		"b/sub/other.txt": nil,
+	})
+
+	// Test ExpandBraces = true matches rs, h, and md files
+	matches, err := ctx.glob(pathtools.GlobArgs{Pattern: "a/*.{rs,h,md}", ExpandBraces: true})
+	if err != nil {
+		t.Fatal("unexpected error", err)
+	}
+	if !slices.Equal(matches, []string{"a/foo.rs", "a/bar.h", "a/baz.md"}) {
+		t.Errorf(`expected ["a/foo.rs", "a/bar.h", "a/baz.md"], got %v`, matches)
+	}
+
+	// Test ExpandBraces = false does not expand
+	matchesNoExpand, err := ctx.glob(pathtools.GlobArgs{Pattern: "a/*.{rs,h,md}", ExpandBraces: false})
+	if err != nil {
+		t.Fatal("unexpected error", err)
+	}
+	if len(matchesNoExpand) != 0 {
+		t.Errorf(`expected [], got %v`, matchesNoExpand)
+	}
+
+	// Test recursive glob with braces
+	matchesRecursive, err := ctx.glob(pathtools.GlobArgs{Pattern: "**/*.{rs,h,md}", ExpandBraces: true})
+	if err != nil {
+		t.Fatal("unexpected error", err)
+	}
+	expectedRecursive := []string{
+		"a/foo.rs", "a/bar.h", "a/baz.md",
+		"b/sub/test.rs", "b/sub/header.h", "b/sub/readme.md",
+	}
+	if !slices.Equal(matchesRecursive, expectedRecursive) {
+		t.Errorf(`expected %v, got %v`, expectedRecursive, matchesRecursive)
+	}
+
+	// Test multiple directory components with braces
+	matchesMultiDir, err := ctx.glob(pathtools.GlobArgs{Pattern: "b/{sub,other}/*.rs", ExpandBraces: true})
+	if err != nil {
+		t.Fatal("unexpected error", err)
+	}
+	if !slices.Equal(matchesMultiDir, []string{"b/sub/test.rs"}) {
+		t.Errorf(`expected ["b/sub/test.rs"], got %v`, matchesMultiDir)
+	}
+
+	// Test error when braces cross path components
+	_, err = ctx.glob(pathtools.GlobArgs{Pattern: "{a/b,c}", ExpandBraces: true})
+	if err == nil {
+		t.Error("expected error for braces crossing path components, got nil")
+	}
+}

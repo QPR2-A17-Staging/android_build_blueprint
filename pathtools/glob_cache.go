@@ -33,7 +33,7 @@ import (
 // globFileMagic is the header used at the top of the glob cache file.  Any change to the
 // on-disk format of the cache should be accompanied by a change to the magic string to
 // avoid exposing the decoder to an unexpected format.
-const globFileMagic = "Soong glob file version 3\n"
+const globFileMagic = "Soong glob file version 4\n"
 
 // globFileEncoder writes a list of globs to a cache file.  It's helpers are conceptually
 // similar to the ones in the gobtools package, and the encoder is similar to the
@@ -109,6 +109,10 @@ func (e *globFileEncoder) encode(globs []GlobResult) error {
 			return err
 		}
 		err = e.writeBool(glob.Args.FilterDanglingSymlinks)
+		if err != nil {
+			return err
+		}
+		err = e.writeBool(glob.Args.ExpandBraces)
 		if err != nil {
 			return err
 		}
@@ -220,6 +224,11 @@ func (d *GlobFileDecoder) Decode() (GlobResult, error) {
 	glob.Args.Follow = ShouldFollowSymlinks(follow)
 
 	glob.Args.FilterDanglingSymlinks, err = d.readBool()
+	if err != nil {
+		return GlobResult{}, err
+	}
+
+	glob.Args.ExpandBraces, err = d.readBool()
 	if err != nil {
 		return GlobResult{}, err
 	}
