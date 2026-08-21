@@ -1052,6 +1052,14 @@ type BottomUpMutatorContext interface {
 	// namespaces.
 	AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy
 
+	// AddFarVariationDependenciesIgnoringNamespacesIf adds dependencies from the current module to all modules
+	// of the specified moduleTypes that satisfy the given predicate, using the requested variations and searching
+	// across all namespaces.
+	//
+	// WARNING: This method intentionally bypasses namespace boundaries to discover
+	// candidate modules globally. Avoid using this method unless strictly necessary.
+	AddFarVariationDependenciesIgnoringNamespacesIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy
+
 	// AddReverseDependency adds a dependency from the destination to the given module.
 	// Does not affect the ordering of the current mutator pass, but will be ordered
 	// correctly for all future mutator passes.  All reverse dependencies for a destination module are
@@ -1239,14 +1247,14 @@ func (mctx *mutatorContext) AddExactDependencyIf(module Module, tag DependencyTa
 }
 
 func (mctx *mutatorContext) AddDependenciesIgnoringNamespacesIf(moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
-	return mctx.addVariationDependenciesIgnoringVisibilityIf(nil, moduleTypes, tag, predicate, false)
+	return mctx.addVariationDependenciesIgnoringNamespacesIf(nil, moduleTypes, tag, predicate, false)
 }
 
-func (mctx *mutatorContext) AddFarVariationDependenciesIgnoringVisibilityIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
-	return mctx.addVariationDependenciesIgnoringVisibilityIf(variations, moduleTypes, tag, predicate, true)
+func (mctx *mutatorContext) AddFarVariationDependenciesIgnoringNamespacesIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate) []ModuleProxy {
+	return mctx.addVariationDependenciesIgnoringNamespacesIf(variations, moduleTypes, tag, predicate, true)
 }
 
-func (mctx *mutatorContext) addVariationDependenciesIgnoringVisibilityIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate, far bool) []ModuleProxy {
+func (mctx *mutatorContext) addVariationDependenciesIgnoringNamespacesIf(variations []Variation, moduleTypes []string, tag DependencyTag, predicate AddDependencyPredicate, far bool) []ModuleProxy {
 	var depInfos []ModuleProxy
 	modInfo := mctx.Module().info()
 
@@ -1258,7 +1266,6 @@ func (mctx *mutatorContext) addVariationDependenciesIgnoringVisibilityIf(variati
 			candidateGroups = append(candidateGroups, mctx.context.modulesByType[moduleType]...)
 		}
 	}
-
 	candidateGroups = append([]*moduleGroup(nil), candidateGroups...)
 	slices.SortFunc(candidateGroups, func(a, b *moduleGroup) int {
 		return strings.Compare(a.name, b.name)
@@ -1268,7 +1275,7 @@ func (mctx *mutatorContext) addVariationDependenciesIgnoringVisibilityIf(variati
 		if group.name == mctx.ModuleName() {
 			continue
 		}
-		di, errs := mctx.context.addVariationDependencyOnGroup(modInfo, mctx.mutator, mctx.config, nil, tag, group, false, predicate, true)
+		di, errs := mctx.context.addVariationDependencyOnGroup(modInfo, mctx.mutator, mctx.config, variations, tag, group, far, predicate, true, true)
 		if len(errs) > 0 {
 			mctx.errs = append(mctx.errs, errs...)
 		}
