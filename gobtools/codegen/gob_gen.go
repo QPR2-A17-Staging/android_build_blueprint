@@ -383,7 +383,7 @@ func (g *gobGen) importPackage(pkgName string, pkgDir string) {
 		}
 		node, err := parseFile(match)
 		if err != nil {
-			panic(fmt.Errorf("failed to parse file: %s", match))
+			panic(fmt.Errorf("failed to parse file: %s: %w", match, err))
 		}
 		g.loadTypes(node)
 	}
