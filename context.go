@@ -2579,10 +2579,10 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 		} else {
 			// Apply the outgoing transition if it was not explicitly requested.
 			var srcTransitionInfo TransitionInfo
-			if (!far || transitionMutator.neverFar) && len(module.transitionInfos) > transitionMutator.index {
+			if !far && len(module.transitionInfos) > transitionMutator.index {
 				srcTransitionInfo = module.transitionInfos[transitionMutator.index]
 			}
-			if (!far || transitionMutator.neverFar) && srcTransitionInfo == nil && module.createdOnDemand {
+			if !far && srcTransitionInfo == nil && module.createdOnDemand {
 				if transitionMutator.index < len(module.requestedOnDemandTransitionInfos) && module.requestedOnDemandTransitionInfos[transitionMutator.index] != nil {
 					srcTransitionInfo = module.requestedOnDemandTransitionInfos[transitionMutator.index]
 				} else {
@@ -2714,16 +2714,6 @@ func (c *Context) findVariant(config any, module *moduleInfo, depTag DependencyT
 			newVariant = module.requestedOnDemandVariant.clone()
 		} else {
 			newVariant = module.variant.variations.clone()
-		}
-	} else {
-		variations := module.variant.variations
-		if module.createdOnDemand {
-			variations = module.requestedOnDemandVariant
-		}
-		for _, transitionMutator := range c.transitionMutators {
-			if transitionMutator.neverFar {
-				newVariant.set(transitionMutator.name, variations.get(transitionMutator.name))
-			}
 		}
 	}
 	for _, v := range requestedVariations {

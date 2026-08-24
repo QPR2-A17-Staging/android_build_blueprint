@@ -215,7 +215,6 @@ type transitionMutatorImpl struct {
 	index         int
 	mutatorIndex  int // index across all mutators.
 	inputVariants map[*moduleGroup][]*moduleInfo
-	neverFar      bool
 }
 
 // Adds each argument in items to l if it's not already there.
@@ -500,39 +499,17 @@ func (t *transitionMutatorImpl) mutateMutator(mctx BottomUpMutatorContext) {
 	t.mutator.Mutate(mctx, module.transitionInfos[t.index])
 }
 
-type TransitionMutatorHandle interface {
-	// NeverFar causes the variations created by this mutator to never be ignored when adding
-	// far variation dependencies. Normally, far variation dependencies ignore all the variants
-	// of the source module, and only use the variants explicitly requested by the
-	// AddFarVariationDependencies call.
-	NeverFar() TransitionMutatorHandle
-}
-
-type transitionMutatorHandle struct {
-	inner MutatorHandle
-	impl  *transitionMutatorImpl
-}
-
-var _ TransitionMutatorHandle = (*transitionMutatorHandle)(nil)
-
-func (h *transitionMutatorHandle) NeverFar() TransitionMutatorHandle {
-	h.impl.neverFar = true
-	return h
-}
-
-func (c *Context) RegisterTransitionMutator(name string, mutator TransitionMutator) TransitionMutatorHandle {
+func (c *Context) RegisterTransitionMutator(name string, mutator TransitionMutator) {
 	impl := &transitionMutatorImpl{name: name, mutator: mutator}
 
 	c.registerTransitionPropagateMutator(name+"_propagate", impl.propagateMutator)
-	bottomUpHandle := c.RegisterBottomUpMutator(name, impl.bottomUpMutator).setTransitionMutator(impl)
+	c.RegisterBottomUpMutator(name, impl.bottomUpMutator).setTransitionMutator(impl)
 	c.RegisterBottomUpMutator(name+"_mutate", impl.mutateMutator)
 
 	impl.index = len(c.transitionMutators)
 	impl.mutatorIndex = len(c.mutatorInfo) - 1
 	c.transitionMutators = append(c.transitionMutators, impl)
 	c.transitionMutatorNames = append(c.transitionMutatorNames, name)
-
-	return &transitionMutatorHandle{inner: bottomUpHandle, impl: impl}
 }
 
 // This function is called for every dependency edge to determine which
