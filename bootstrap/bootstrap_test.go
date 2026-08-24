@@ -204,7 +204,9 @@ func assertModule(t *testing.T, ctx *blueprint.Context, config *testConfig, expe
 	for _, dep := range expected.compileDeps {
 		wCompileDeps = append(wCompileDeps, filepath.Join(intermediatesDir, dep, dep+".a"))
 	}
-	wCompileDeps = append(wCompileDeps, "stdlibImportcfgDeps", filepath.Join(intermediatesDir, expected.name, expected.name+".a.importcfg"))
+	wCompileDeps = append(wCompileDeps, "stdlibImportcfgDeps")
+	wCompileDeps = append(wCompileDeps, filepath.Join(intermediatesDir, expected.name, expected.name+".a.importcfg"))
+	wCompileDeps = append(wCompileDeps, filepath.Join(intermediatesDir, expected.name, "go_package_metadata.json"))
 	if g := compile.Implicits; !slices.Equal(g, wCompileDeps) {
 		t.Errorf("expected %s compile deps %q, got %q", expected.name, wCompileDeps, g)
 	}

@@ -16,6 +16,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,6 +32,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/google/blueprint/bootstrap/gometadata"
+	bpparser "github.com/google/blueprint/parser"
 )
 
 // This file provides functionality to auto-generate custom Encode and Decode
@@ -61,14 +65,18 @@ import (
 //   - Interfaces.
 //   - Other user defined structs (which should have generated Encode and Decode methods)
 
-var verify = flag.Bool("verify", false, "verify existing outputs")
+var (
+	mode      string
+	moveToTop bool
+)
+
+func init() {
+	flag.StringVar(&mode, "mode", "generate", "generate or verify")
+	flag.BoolVar(&moveToTop, "moveToTop", false, "move to the top of the android source tree")
+}
 
 const genGobAnnotation = "@auto-generate: gob"
 const genCopyFromAnnotation = "@auto-generate: copyfrom"
-const blueprintPkgPrefix = "github.com/google/blueprint"
-const blueprintPkgPath = "build/blueprint"
-const soongPkgPrefix = "android/soong"
-const soongPkgPath = "build/soong"
 const gobtoolsImport = `"github.com/google/blueprint/gobtools"`
 const proptoolsImport = `"github.com/google/blueprint/proptools"`
 const reflectImport = `"reflect"`
@@ -95,9 +103,9 @@ type gobGen struct {
 	pkgStructs map[string]structMap
 	importPkgs map[string]string
 	curPackage string
-	sourceDir  string
 	fieldId    int
 	imports    map[string]bool
+	pkgFiles   map[string][]string
 }
 
 func newGobGen() *gobGen {
@@ -105,40 +113,206 @@ func newGobGen() *gobGen {
 		pkgStructs: make(map[string]structMap),
 		importPkgs: make(map[string]string),
 		imports:    make(map[string]bool),
+		pkgFiles:   make(map[string][]string),
 	}
+}
+
+func (g *gobGen) addPkgFile(pkgPath string, srcFile string) {
+	pkgName := path.Base(pkgPath)
+	if !slices.Contains(g.pkgFiles[pkgPath], srcFile) {
+		g.pkgFiles[pkgPath] = append(g.pkgFiles[pkgPath], srcFile)
+	}
+	if pkgName != pkgPath {
+		if !slices.Contains(g.pkgFiles[pkgName], srcFile) {
+			g.pkgFiles[pkgName] = append(g.pkgFiles[pkgName], srcFile)
+		}
+	}
+	if _, ok := g.importPkgs[pkgName]; !ok {
+		g.importPkgs[pkgName] = pkgPath
+	}
+}
+
+func (g *gobGen) loadPkgFilesData(data string) error {
+	lines := strings.Split(data, "\n")
+	var curPkg string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasSuffix(line, ".go") {
+			curPkg = line
+		} else {
+			if curPkg == "" {
+				return fmt.Errorf("found source file %s without preceding package", line)
+			}
+			g.addPkgFile(curPkg, line)
+		}
+	}
+	return nil
+}
+
+func (g *gobGen) loadPkgFiles(filePath string) error {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	return g.loadPkgFilesData(string(data))
 }
 
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [sources]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s -mode=<generate|verify> <manifest file>\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	sources := slices.Clone(flag.Args())
 
-	if f := os.Getenv("GOFILE"); f != "" {
-		sources = append(sources, f)
-	}
-
-	if len(sources) == 0 {
+	var manifestPath string
+	if flag.NArg() == 1 {
+		manifestPath = flag.Arg(0)
+	} else if flag.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "Too many arguments\n")
 		flag.Usage()
+		os.Exit(1)
 	}
 
-	g := newGobGen()
-	curDir, _ := os.Getwd()
-	if *verify {
-		// verify mode, the current directory is the base of the source tree.
-		g.sourceDir = curDir
-	} else {
-		var err error
-		if g.sourceDir, err = getTop(curDir); err != nil {
-			panic(err)
+	if manifestPath == "" {
+		// When run with `go generate`, find the manifest automatically.
+		top, err := getTop()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to find the root of the source tree: %s\n", err)
+			os.Exit(1)
+		}
+		dir, name, err := findModule(top)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to find go module: %s\n", err)
+			fmt.Fprintf(os.Stderr, "Consider supplying the module's go_package_metadata.json manually as the first argument on the command line.\n")
+			fmt.Fprintf(os.Stderr, "Usually it's in out/soong/.intermediates/path/to/module/modulename/go_package_metadata.json\n")
+			os.Exit(1)
+		}
+		if err = os.Chdir(top); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to change directory to the root of the android source tree: %s\n", err)
+			os.Exit(1)
+		}
+		outDir := "out"
+		if envOutDir := os.Getenv("OUT_DIR"); envOutDir != "" {
+			outDir = envOutDir
+		}
+		manifestPath = filepath.Join(outDir, "soong/.intermediates", dir, name, "go_package_metadata.json")
+	}
+
+	if moveToTop {
+		top, err := getTop()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to find the root of the source tree: %s\n", err)
+			os.Exit(1)
+		}
+		if err := os.Chdir(top); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to change directory to the root of the android source tree: %s\n", err)
+			os.Exit(1)
 		}
 	}
 
+	manifestContents, err := os.ReadFile(manifestPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to read manifest file: %s\n", err)
+		os.Exit(1)
+	}
+	var manifest gometadata.GoPackageMetadata
+	if err := json.Unmarshal(manifestContents, &manifest); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to unmarshal manifest file: %s\n", err)
+		os.Exit(1)
+	}
+
+	switch mode {
+	case "generate":
+		err = generateMain(manifest)
+	case "verify":
+		err = verifyMain(manifestPath, manifest)
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown mode: %s\n", mode)
+		flag.Usage()
+		os.Exit(1)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(1)
+	}
+}
+
+// Finds the first go module in the Androdi.bp file in the current directory.
+// Returns the directory and name of the module.
+func findModule(top string) (string, string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := filepath.Rel(top, cwd)
+	if err != nil {
+		return "", "", err
+	}
+	data, err := os.ReadFile("Android.bp")
+	if err != nil {
+		return "", "", err
+	}
+
+	parsed, errs := bpparser.ParseAndEval("Android.bp", strings.NewReader(string(data)), bpparser.NewScope(nil))
+	if len(errs) > 0 {
+		return "", "", errors.Join(errs...)
+	}
+	var name string
+	for _, def := range parsed.Defs {
+		if module, ok := def.(*bpparser.Module); ok {
+			if module.Type == "bootstrap_go_package" || module.Type == "blueprint_go_binary" {
+				for _, prop := range module.Properties {
+					if prop.Name == "name" {
+						if nameString, ok := prop.Value.(*bpparser.String); ok {
+							name = nameString.Value
+						} else {
+							return "", "", fmt.Errorf("Go module name in Android.bp was not a simple string")
+						}
+						break
+					}
+				}
+			}
+		}
+		if name != "" {
+			break
+		}
+	}
+
+	if name == "" {
+		return "", "", fmt.Errorf("Could not find go module in Android.bp")
+	}
+	return dir, name, nil
+}
+
+func generateMain(manifest gometadata.GoPackageMetadata) error {
+	out, _, err := generate(manifest)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(manifest.SerializersDestinationFile, out, 0o666); err != nil {
+		return fmt.Errorf("failed to write output to %s: %s\n", manifest.SerializersDestinationFile, err)
+	}
+	return nil
+}
+
+func generate(manifest gometadata.GoPackageMetadata) ([]byte, map[string][]string, error) {
+	g := newGobGen()
+	sourceMapping, err := getSourceMapping(manifest)
+	if err != nil {
+		return nil, nil, err
+	}
+	for pkgPath, files := range sourceMapping {
+		for _, file := range files {
+			g.addPkgFile(pkgPath, file)
+		}
+	}
+
+	sources := g.pkgFiles[manifest.PkgPath]
+
 	var out []byte
-	var outputFile string
-	var err error
 	for _, s := range sources {
 		// Skip previously generated code files (*_enc.go) so that running gob_gen on all
 		// files in a directory (e.g., via `go generate` or wildcard `*.go`) does not process
@@ -146,37 +320,96 @@ func main() {
 		if strings.HasSuffix(s, "_enc.go") {
 			continue
 		}
-		out, outputFile, err = g.generate(s, out, *verify)
+		out, err = g.generate(s, out)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to generate output for %s: %s\n", s, err)
-			os.Exit(1)
+			return nil, nil, fmt.Errorf("failed to generate output for %s: %s\n", s, err)
+		}
+	}
+	return out, sourceMapping, nil
+}
+
+// Returns a mapping from package path -> source files in that package
+func getSourceMapping(manifest gometadata.GoPackageMetadata) (map[string][]string, error) {
+	seen := make(map[string]bool)
+	result := make(map[string][]string)
+	var process func(manifest gometadata.GoPackageMetadata) error
+	process = func(manifest gometadata.GoPackageMetadata) error {
+		if _, ok := seen[manifest.MetadataPath]; ok {
+			return nil
+		}
+		seen[manifest.MetadataPath] = true
+
+		result[manifest.PkgPath] = manifest.Sources
+
+		for _, dep := range manifest.Deps {
+			data, err := os.ReadFile(dep)
+			if err != nil {
+				return err
+			}
+			var depManifest gometadata.GoPackageMetadata
+			if err = json.Unmarshal(data, &depManifest); err != nil {
+				return err
+			}
+			if err = process(depManifest); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	err := process(manifest)
+	return result, err
+}
+
+func verifyMain(manifestPath string, manifest gometadata.GoPackageMetadata) error {
+	if err := verifyMainInner(manifestPath, manifest); err != nil {
+		return err
+	}
+
+	return os.WriteFile(manifest.VerifySerializersStamp, nil, 0o666)
+}
+
+func verifyMainInner(manifestPath string, manifest gometadata.GoPackageMetadata) error {
+	generatedContents, sourceMapping, err := generate(manifest)
+	if err != nil {
+		return err
+	}
+
+	if len(generatedContents) == 0 {
+		_, err := os.Stat(manifest.SerializersDestinationFile)
+		if err == nil {
+			return fmt.Errorf("found unexpected empty generated file %s, delete it", manifest.SerializersDestinationFile)
+		}
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+
+	actual, err := os.ReadFile(manifest.SerializersDestinationFile)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("generated file %s does not exist, run `go run -C build/blueprint/gobtools/codegen . --movetotop %s`",
+			manifest.SerializersDestinationFile, manifestPath)
+	}
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(generatedContents, actual) {
+		return fmt.Errorf("generated file %s has out of date contents, run `go run -C build/blueprint/gobtools/codegen . --moveToTop %s`",
+			manifest.SerializersDestinationFile, manifestPath)
+	}
+
+	allSrcs := make(map[string]bool)
+	for _, files := range sourceMapping {
+		for _, file := range files {
+			allSrcs[file] = true
 		}
 	}
 
-	if *verify {
-		if len(out) == 0 {
-			err := expectNotExist(outputFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "verification error: %s\n", err)
-				os.Exit(1)
-			}
-		} else {
-			if err := expectContents(outputFile, out); err != nil {
-				fmt.Fprintf(os.Stderr, "verification error: %s\n", err)
-				os.Exit(1)
-			}
-			if !slices.Contains(sources, outputFile) {
-				fmt.Fprintf(os.Stderr, "verification error: generated file %s is not in srcs\n", outputFile)
-				os.Exit(1)
-			}
-		}
-	} else if len(out) > 0 {
-		err = os.WriteFile(outputFile, out, 0666)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to write output to %s: %s\n", outputFile, err)
-			os.Exit(1)
-		}
+	if _, found := allSrcs[manifest.SerializersDestinationFile]; !found {
+		return fmt.Errorf("verification error: generated file %s is not in srcs\n", manifest.SerializersDestinationFile)
 	}
+	return nil
 }
 
 const (
@@ -307,8 +540,13 @@ func mergeSections(origContent []byte, newContent string) []byte {
 
 // getTop finds the root of the source tree.
 // It mimics the behavior of the build/make/envsetup.sh.
-func getTop(curDir string) (string, error) {
+func getTop() (string, error) {
 	const topFile = "build/make/core/envsetup.mk"
+
+	curDir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
 
 	// Start searching from the current directory.
 	dir := curDir
@@ -336,54 +574,32 @@ func getTop(curDir string) (string, error) {
 	panic(fmt.Errorf("failed to find the root of the source tree: %s", curDir))
 }
 
-func (g *gobGen) findPackagePath(pkgName string) string {
-	var pkgDir string
-	baseDir := strings.TrimPrefix(g.importPkgs[pkgName], blueprintPkgPrefix)
-	if baseDir != g.importPkgs[pkgName] {
-		pkgDir = filepath.Join(g.sourceDir, blueprintPkgPath, baseDir)
-	} else {
-		baseDir = strings.TrimPrefix(g.importPkgs[pkgName], soongPkgPrefix)
-		if baseDir != g.importPkgs[pkgName] {
-			pkgDir = filepath.Join(g.sourceDir, soongPkgPath, baseDir)
-		}
-	}
-	if pkgDir == "" {
-		panic(fmt.Errorf("failed to find the package path: %s %s", pkgName, g.importPkgs[pkgName]))
-	}
-
-	return pkgDir
-}
-
-func (g *gobGen) importPackage(pkgName string, pkgDir string) {
+func (g *gobGen) importPackage(pkgName string) {
 	if _, ok := g.pkgStructs[pkgName]; ok {
 		return
 	}
-	includePattern := "*.go"
-	excludePattern := "*_test.go"
 
-	fullPattern := filepath.Join(pkgDir, includePattern)
-
-	matches, err := filepath.Glob(fullPattern)
-	if err != nil {
-		panic(fmt.Errorf("error matching include pattern: %v", err))
+	var files []string
+	if pkgFiles, ok := g.pkgFiles[pkgName]; ok && len(pkgFiles) > 0 {
+		files = pkgFiles
+	} else if pkgPath, ok := g.importPkgs[pkgName]; ok {
+		if pkgFiles, ok := g.pkgFiles[pkgPath]; ok && len(pkgFiles) > 0 {
+			files = pkgFiles
+		}
 	}
 
-	if len(matches) == 0 {
-		panic(fmt.Errorf("No files found matching pattern '%s' in directory '%s'\n", includePattern, pkgDir))
-		return
+	if len(files) == 0 {
+		panic(fmt.Errorf("package '%s' not found", pkgName))
 	}
 
-	for _, match := range matches {
-		ok, err := filepath.Match(excludePattern, match)
+	for _, file := range files {
+		node, err := parseFile(file)
 		if err != nil {
-			panic(fmt.Errorf("error matching exclude pattern: %v", err))
+			panic(fmt.Errorf("failed to parse file: %s: %w", file, err))
 		}
-		if ok {
-			continue
-		}
-		node, err := parseFile(match)
-		if err != nil {
-			panic(fmt.Errorf("failed to parse file: %s: %w", match, err))
+		filePkgName := node.Name.Name
+		if _, ok := g.pkgFiles[filePkgName]; !ok {
+			g.pkgFiles[filePkgName] = files
 		}
 		g.loadTypes(node)
 	}
@@ -410,12 +626,22 @@ func parseFile(source string) (*ast.File, error) {
 func (g *gobGen) generateRegistry(structDecl *ast.TypeSpec, codeBody *strings.Builder, initCodeBody *strings.Builder) {
 	structName := structDecl.Name.Name
 	typeId := structName + "GobRegId"
-	codeBody.WriteString(fmt.Sprintf("\tvar %s int16\n", typeId))
-	codeBody.WriteString("func (r " + structName + ") GetTypeId() int16 {\n")
-	codeBody.WriteString(fmt.Sprintf("\treturn %s\n", typeId))
+	codeBody.WriteString("\tvar ")
+	codeBody.WriteString(typeId)
+	codeBody.WriteString(" int16\n")
+	codeBody.WriteString("func (r ")
+	codeBody.WriteString(structName)
+	codeBody.WriteString(") GetTypeId() int16 {\n")
+	codeBody.WriteString("\treturn ")
+	codeBody.WriteString(typeId)
+	codeBody.WriteString("\n")
 	codeBody.WriteString("}\n\n")
 
-	initCodeBody.WriteString(fmt.Sprintf("\t%s = gobtools.RegisterType(func() gobtools.CustomDec { return new(%s) })\n", typeId, structName))
+	initCodeBody.WriteString("\t")
+	initCodeBody.WriteString(typeId)
+	initCodeBody.WriteString(" = gobtools.RegisterType(func() gobtools.CustomDec { return new(")
+	initCodeBody.WriteString(structName)
+	initCodeBody.WriteString(")})\n")
 	g.imports[gobtoolsImport] = true
 }
 
@@ -431,22 +657,32 @@ func (g *gobGen) generateCopyFrom(pkgName, structName string, codeBody *strings.
 	return nil
 }
 
-func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, string, error) {
+func (g *gobGen) generate(source string, input []byte) ([]byte, error) {
 	node, err := parseFile(source) // Find the file containing the struct
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	for _, p := range node.Imports {
 		pkgPath := strings.ReplaceAll(p.Path.Value, "\"", "")
-		if strings.HasPrefix(pkgPath, blueprintPkgPrefix) || strings.HasPrefix(pkgPath, soongPkgPrefix) {
-			pkgName := path.Base(pkgPath)
-			if _, ok := g.importPkgs[pkgName]; !ok {
-				g.importPkgs[pkgName] = pkgPath
-			}
+		pkgName := path.Base(pkgPath)
+		if p.Name != nil && p.Name.Name != "" {
+			pkgName = p.Name.Name
+		}
+		if _, ok := g.importPkgs[pkgName]; !ok {
+			g.importPkgs[pkgName] = pkgPath
 		}
 	}
 	g.curPackage = node.Name.Name
-	g.importPackage(g.curPackage, path.Dir(source))
+	for pkgPath, files := range g.pkgFiles {
+		if slices.Contains(files, source) {
+			g.pkgFiles[g.curPackage] = files
+			if _, ok := g.importPkgs[g.curPackage]; !ok {
+				g.importPkgs[g.curPackage] = pkgPath
+			}
+			break
+		}
+	}
+	g.importPackage(g.curPackage)
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s\n\n", codeGenComment)
@@ -474,15 +710,14 @@ func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, str
 		}
 		if hasAnnotation(node, structDecl, genCopyFromAnnotation) {
 			if err := g.generateCopyFrom(g.curPackage, structDecl.Name.Name, codeBody); err != nil {
-				return nil, "", err
+				return nil, err
 			}
 		}
 		codeBodies = append(codeBodies, codeBody)
 	}
 
-	outputFile := filepath.Join(filepath.Dir(source), g.curPackage+"_enc.go")
 	if len(codeBodies) == 0 {
-		return input, outputFile, nil
+		return input, nil
 	}
 
 	initCodeBody.WriteString("}\n\n")
@@ -501,46 +736,11 @@ func (g *gobGen) generate(source string, input []byte, verify bool) ([]byte, str
 
 	out, err := format.Source(b.Bytes())
 	if err != nil {
-		return nil, "", fmt.Errorf("source format error: %w", err)
+		return nil, fmt.Errorf("source format error: %w", err)
 	}
 
-	if !verify {
-		input, err = os.ReadFile(outputFile)
-		if err != nil && !os.IsNotExist(err) {
-			return nil, "", err
-		}
-	}
 	out = mergeSections(input, string(out))
-	return out, outputFile, nil
-}
-
-// expectContents verifies the that file contains the given bytes, returning an error that describes
-// how to fix the problem if it does not.
-func expectContents(file string, expected []byte) error {
-	actual, err := os.ReadFile(file)
-	if os.IsNotExist(err) {
-		return fmt.Errorf("generated file %s does not exist, rerun `go generate` in %s",
-			file, filepath.Dir(file))
-	}
-	if err != nil {
-		return err
-	}
-
-	if len(expected) == 0 {
-		return fmt.Errorf("found unexpected generated file %s, delete it", file)
-	}
-
-	if !bytes.Equal(actual, expected) {
-		missing := missingSections(actual, expected)
-		if len(missing) > 0 {
-			return fmt.Errorf("some files were removed: %s, delete %s and rerun `go generate` in %s",
-				strings.Join(missing, ", "), file, filepath.Dir(file))
-		}
-		return fmt.Errorf("generated file %s has out of date contents, rerun `go generate` in %s",
-			file, filepath.Dir(file))
-	}
-
-	return nil
+	return out, nil
 }
 
 // parseSectionMarkers scans content and returns a set of all begin markers found.
@@ -571,17 +771,4 @@ func missingSections(origContent, newContent []byte) (missing []string) {
 	}
 
 	return missing
-}
-
-// expectNotExist verifies that the file does not exist, returning an error that describes how to
-// fix the problem if it does.
-func expectNotExist(file string) error {
-	_, err := os.Stat(file)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("expected %s to not exist, delete it", file)
 }
