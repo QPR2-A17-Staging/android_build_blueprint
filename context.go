@@ -520,7 +520,7 @@ func (c *Context) loadOrCreateVariantOnDemand(config any, module *moduleInfo, de
 	}
 	for _, mutator := range slices.Sorted(maps.Keys(module.requestedOnDemandVariant.variations)) {
 		variantSb.WriteString("-")
-		variantSb.WriteString(variant.variations[mutator])
+		variantSb.WriteString(module.requestedOnDemandVariant.variations[mutator])
 	}
 	for _, oti := range moduleOutgoingTransitionInfos {
 		if oti != nil && oti.Variation() != "" {
