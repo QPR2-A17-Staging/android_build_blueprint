@@ -22,17 +22,14 @@ import (
 	"testing"
 )
 
-func testTransitionCommon(bp string, neverFar bool, ctxHook func(*Context)) (*Context, []error) {
+func testTransitionCommon(bp string, ctxHook func(*Context)) (*Context, []error) {
 	ctx := newContext()
 	ctx.MockFileSystem(map[string][]byte{
 		"Android.bp": []byte(bp),
 	})
 
 	ctx.RegisterBottomUpMutator("deps", depsMutator)
-	handle := ctx.RegisterTransitionMutator("transition", transitionTestMutator{})
-	if neverFar {
-		handle.NeverFar()
-	}
+	ctx.RegisterTransitionMutator("transition", transitionTestMutator{})
 	ctx.RegisterBottomUpMutator("post_transition_deps", postTransitionDepsMutator).UsesReverseDependencies()
 
 	ctx.RegisterModuleType("transition_module", newTransitionModule)
@@ -55,15 +52,11 @@ func testTransitionCommon(bp string, neverFar bool, ctxHook func(*Context)) (*Co
 }
 
 func testTransition(bp string) (*Context, []error) {
-	return testTransitionCommon(bp, false, nil)
-}
-
-func testTransitionNeverFar(bp string) (*Context, []error) {
-	return testTransitionCommon(bp, true, nil)
+	return testTransitionCommon(bp, nil)
 }
 
 func testTransitionAllowMissingDeps(bp string) (*Context, []error) {
-	return testTransitionCommon(bp, false, func(ctx *Context) {
+	return testTransitionCommon(bp, func(ctx *Context) {
 		ctx.SetAllowMissingDependencies(true)
 	})
 }
@@ -430,38 +423,6 @@ func TestFarVariationDep(t *testing.T) {
 	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "c"), "D()")
 }
 
-func TestNeverFarFarVariationDep(t *testing.T) {
-	ctx, errs := testTransitionNeverFar(`
-		transition_module {
-			name: "A",
-			split: ["a"],
-			deps: ["B"],
-		}
-		transition_module {
-			name: "B",
-			split: ["", "a"],
-		}
-		transition_module {
-			name: "C",
-			split: ["c"],
-			post_transition_far_deps: ["D"],
-		}
-		transition_module {
-			name: "D",
-			split: ["", "c"],
-		}
-	`)
-	assertNoErrors(t, errs)
-
-	checkTransitionVariants(t, ctx, "A", []string{"a"})
-	checkTransitionVariants(t, ctx, "B", []string{"", "a"})
-	checkTransitionVariants(t, ctx, "C", []string{"c"})
-	checkTransitionVariants(t, ctx, "D", []string{"", "c"})
-
-	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "A", "a"), "B(a)")
-	checkTransitionDeps(t, ctx, getTransitionModule(ctx, "C", "c"), "D(c)")
-}
-
 func TestPostTransitionReverseDepsErrorOnMissingDep(t *testing.T) {
 	_, errs := testTransition(`
 		transition_module {
@@ -673,7 +634,6 @@ func TestOnDemandDependendcyVariantLeafNode(t *testing.T) {
 			split_on_demand: ["b1", "d1"], // b1 has a rdep, d1 does not.
 		}
 	`,
-		false,
 		func(ctx *Context) {
 			// Add a mutator that runs after transition mutator, and mutates the properties of transition_module.
 			ctx.RegisterBottomUpMutator("post_transition_bottom_up", func(mctx BottomUpMutatorContext) {
@@ -841,7 +801,6 @@ func TestOnDemandDependendcyVariantMultipleTransitions(t *testing.T) {
 			incoming: "1", // Override the transition request of rdeps.
 		}
 	`,
-		false,
 		func(ctx *Context) {
 			// Add a second transition.
 			ctx.RegisterTransitionMutator("transition2", transitionTestMutatorPanicInMutate{})
@@ -885,7 +844,6 @@ func TestOnDemandDependencyVariantFromCoalesedMutatorGroup(t *testing.T) {
 			split_on_demand: ["b1", "d1"], // b1 has a rdep, d1 does not.
 		}
 	`,
-		false,
 		func(ctx *Context) {
 			// Add a mutator that runs after transition mutator and
 			// uses AddDependency to create an on-demand variant from B->C
@@ -950,7 +908,7 @@ func TestNoPreviewOfFutureStateOfOnDemandVariants(t *testing.T) {
 			_, _ = OtherModuleProvider(mctx, child, providerTestMutatorInfoProvider)
 		})
 	})
-	ctx.RegisterTransitionMutator("transition", transitionTestMutator{}).NeverFar()
+	ctx.RegisterTransitionMutator("transition", transitionTestMutator{})
 	ctx.RegisterBottomUpMutator("provider_mutator", func(mctx BottomUpMutatorContext) {
 		if t, ok := mctx.Module().(*transitionModule); ok {
 			SetProvider(mctx, providerTestMutatorInfoProvider, &providerTestMutatorInfo{
@@ -990,7 +948,6 @@ func TestReverseDependencyToOnDemandVariant(t *testing.T) {
 			split_on_demand: ["2"],
 		}
 	`,
-		false,
 		nil,
 	)
 	assertNoErrors(t, errs)
@@ -1029,7 +986,6 @@ func TestReverseDependencyFromOnDemandVariant(t *testing.T) {
 			split_on_demand: ["2"],
 		}
 	`,
-		false,
 		nil,
 	)
 	assertNoErrors(t, errs)
@@ -1069,7 +1025,6 @@ func TestAccessProviderFromOnDemandVariant(t *testing.T) {
 			split_on_demand: ["1"],
 		}
 	`,
-		false,
 		func(ctx *Context) {
 			ctx.RegisterBottomUpMutator("provider_mutator", func(mctx BottomUpMutatorContext) {
 				if t, ok := mctx.Module().(*transitionModule); ok {
