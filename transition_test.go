@@ -1203,3 +1203,29 @@ func postTransitionDepsMutator(mctx BottomUpMutatorContext) {
 		}
 	}
 }
+
+// Test that when a module does not support an empty variation "" (its only split is e.g. "c"),
+// attempting to create an on-demand variant with variation "" is rejected as incompatible
+// rather than blindly created.
+func TestOnDemandIncompatibleEmptyVariation(t *testing.T) {
+	t.Parallel()
+	_, errs := testTransitionCommon(`
+		transition_module {
+			name: "D",
+			split: ["c"],
+		}
+
+		transition_module {
+			name: "Caller",
+		}
+	`, func(ctx *Context) {
+		ctx.RegisterBottomUpMutator("post_transition_test", func(mctx BottomUpMutatorContext) {
+			if mctx.ModuleName() == "Caller" {
+				mctx.AddVariationDependencies([]Variation{
+					{Mutator: "transition", Variation: ""},
+				}, walkerDepsTag{follow: true}, "D")
+			}
+		})
+	})
+	assertOneErrorMatches(t, errs, `dependency "D" of "Caller" missing variant:\s*<empty variant>\s*available variants:\s*transition:c`)
+}

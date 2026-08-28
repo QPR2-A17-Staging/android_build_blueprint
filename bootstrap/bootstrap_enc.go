@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"github.com/google/blueprint/gobtools"
 	"github.com/google/blueprint/proptools"
+	"github.com/google/blueprint/uniquelist"
 )
 
 // begin of bootstrap.go
@@ -27,16 +28,58 @@ func (r GoPackageArchiveInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer)
 	if err = gobtools.EncodeString(buf, r.ArchiveFile); err != nil {
 		return err
 	}
+
+	val1 := r.SourceFiles.Len() == 0
+	if err = gobtools.EncodeBool(buf, val1); err != nil {
+		return err
+	}
+	if !val1 {
+		if err = gobtools.EncodeReference(ctx, r.SourceFiles, buf, func(v uniquelist.UniqueList[string], buf *bytes.Buffer) error {
+			val2 := v.ToSlice()
+			if val2 == nil {
+				if err = gobtools.EncodeInt(buf, -1); err != nil {
+					return err
+				}
+			} else {
+				if err = gobtools.EncodeInt(buf, len(val2)); err != nil {
+					return err
+				}
+				for val3 := 0; val3 < len(val2); val3++ {
+					if err = gobtools.EncodeString(buf, val2[val3]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	if err = gobtools.EncodeString(buf, r.MetadataFile); err != nil {
+		return err
+	}
 	return err
 }
 
 func (r GoPackageArchiveInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":bootstrap.GoPackageArchiveInfo")
-	hasher.WriteInt(2)
+	hasher.WriteInt(4)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.PkgPath)
 	hasher.WriteString(":.string")
 	hasher.WriteString(r.ArchiveFile)
+	hasher.WriteString(":.uniquelist.UniqueList[string]")
+	val2 := func(hasher *proptools.Hasher, val1 string) error {
+		hasher.WriteString(":.string")
+		hasher.WriteString(val1)
+		return nil
+	}
+	if err := r.SourceFiles.Hash(hasher, "string", val2); err != nil {
+		return err
+	}
+	hasher.WriteString(":.string")
+	hasher.WriteString(r.MetadataFile)
 	return nil
 }
 
@@ -49,6 +92,41 @@ func (r *GoPackageArchiveInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader
 	}
 
 	err = gobtools.DecodeString(buf, &r.ArchiveFile)
+	if err != nil {
+		return err
+	}
+
+	var val4 bool
+	if err = gobtools.DecodeBool(buf, &val4); err != nil {
+		return err
+	}
+	if !val4 {
+		tmp, err := gobtools.DecodeReference(ctx, &r.SourceFiles, buf, func(value *uniquelist.UniqueList[string], buf *bytes.Reader) error {
+			var val5 []string
+			var val6 int
+			err = gobtools.DecodeInt(buf, &val6)
+			if err != nil {
+				return err
+			}
+			if val6 != -1 {
+				val5 = make([]string, val6)
+				for val7 := 0; val7 < int(val6); val7++ {
+					err = gobtools.DecodeString(buf, &val5[val7])
+					if err != nil {
+						return err
+					}
+				}
+			}
+			*value = uniquelist.Make(val5)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		r.SourceFiles = *tmp
+	}
+
+	err = gobtools.DecodeString(buf, &r.MetadataFile)
 	if err != nil {
 		return err
 	}
@@ -102,16 +180,12 @@ func (r PackageInfo) Encode(ctx gobtools.EncContext, buf *bytes.Buffer) error {
 	if err = r.TransitivePkgs.Encode(ctx, buf); err != nil {
 		return err
 	}
-
-	if err = r.TransitiveSrcs.EncodeString(ctx, buf); err != nil {
-		return err
-	}
 	return err
 }
 
 func (r PackageInfo) CustomHash(hasher *proptools.Hasher) error {
 	hasher.WriteString(":bootstrap.PackageInfo")
-	hasher.WriteInt(5)
+	hasher.WriteInt(4)
 	if err := r.Archive.CustomHash(hasher); err != nil {
 		return err
 	}
@@ -134,14 +208,6 @@ func (r PackageInfo) CustomHash(hasher *proptools.Hasher) error {
 		return nil
 	}
 	if err := r.TransitivePkgs.Hash(hasher, "GoPackageArchiveInfo", val4); err != nil {
-		return err
-	}
-	val6 := func(hasher *proptools.Hasher, val5 string) error {
-		hasher.WriteString(":.string")
-		hasher.WriteString(val5)
-		return nil
-	}
-	if err := r.TransitiveSrcs.Hash(hasher, "string", val6); err != nil {
 		return err
 	}
 	return nil
@@ -185,10 +251,6 @@ func (r *PackageInfo) Decode(ctx gobtools.EncContext, buf *bytes.Reader) error {
 	}
 
 	if err = r.TransitivePkgs.Decode(ctx, buf); err != nil {
-		return err
-	}
-
-	if err = r.TransitiveSrcs.DecodeString(ctx, buf); err != nil {
 		return err
 	}
 

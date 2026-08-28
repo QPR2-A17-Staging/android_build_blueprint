@@ -42,7 +42,7 @@ func (g *gobGen) findType(typeRef typeReference) typeDefTypes {
 		return Unknown
 	}
 	if _, ok := g.pkgStructs[typeRef.pkgName]; !ok {
-		g.importPackage(typeRef.pkgName, g.findPackagePath(typeRef.pkgName))
+		g.importPackage(typeRef.pkgName)
 	}
 
 	ts := g.pkgStructs[typeRef.pkgName][typeRef.typeName]

@@ -5,10 +5,12 @@ bootstrap_go_package {
         "blueprint-depset",
         "blueprint-deptools",
         "blueprint-gobtools",
+        "blueprint-gometadata",
         "blueprint-pathtools",
         "blueprint-prebuiltos",
         "blueprint-proptools",
         "blueprint-bootstrap-bpdoc",
+        "blueprint-uniquelist",
     ],
     pkgPath: "github.com/google/blueprint/bootstrap",
     srcs: [

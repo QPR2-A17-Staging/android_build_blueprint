@@ -2665,16 +2665,18 @@ func (c *Context) applyTransitions(config any, module *moduleInfo, depTag Depend
 			}
 			variant.set(transitionMutator.name, variation)
 			// For on-demand variants, check if requested variation can be supported by `SplitOnDemand`.
-			if onDemandMatchingVariant != nil && variation == "" {
-				onDemandMatchingVariant.requestedOnDemandVariant.delete(transitionMutator.name)
-			} else if onDemandMatchingVariant != nil {
-				if len(onDemandMatchingVariant.requestedOnDemandTransitionInfos) == 0 {
-					onDemandMatchingVariant.requestedOnDemandTransitionInfos = make([]TransitionInfo, len(c.transitionMutators))
+			if onDemandMatchingVariant != nil {
+				if variation == "" {
+					onDemandMatchingVariant.requestedOnDemandVariant.delete(transitionMutator.name)
+				} else {
+					if len(onDemandMatchingVariant.requestedOnDemandTransitionInfos) == 0 {
+						onDemandMatchingVariant.requestedOnDemandTransitionInfos = make([]TransitionInfo, len(c.transitionMutators))
+					}
+					onDemandMatchingVariant.requestedOnDemandTransitionInfos[transitionMutator.index] = finalTransitionInfo
+					onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = variation
 				}
-				onDemandMatchingVariant.requestedOnDemandTransitionInfos[transitionMutator.index] = finalTransitionInfo
 
 				// Rerun till Mutate of the Transition mutator
-				onDemandMatchingVariant.requestedOnDemandVariant.variations[transitionMutator.name] = variation
 				c.rerunMutatorsOnVariantOnDemand(onDemandMatchingVariant, onDemandFromMutatorIndex, transitionMutator.mutatorIndex, nil, config)
 				onDemandFromMutatorIndex = transitionMutator.mutatorIndex + 1
 				found := false

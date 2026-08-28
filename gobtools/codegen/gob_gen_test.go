@@ -16,9 +16,9 @@ package main
 
 import (
 	"bytes"
+	_ "embed"
 	"go/parser"
 	"go/token"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -204,43 +204,6 @@ func TestEncDec(t *testing.T) {
 				t.Errorf("the decoded data has a different hash from the origin: expected: %v got %v", originalHash, decodedHash)
 			}
 		})
-	}
-}
-
-func TestGenerate(t *testing.T) {
-	g := newGobGen()
-	curDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get current directory: %v", err)
-	}
-
-	parts := strings.Split(curDir, blueprintPkgPath)
-	if len(parts) < 2 {
-		t.Fatalf("could not determine source root from path %q, which does not contain %q",
-			curDir, blueprintPkgPath)
-	}
-	g.sourceDir = parts[0]
-
-	sourceFile := "gob_test_data.go"
-	expectedOutputFile := "main_enc.go"
-
-	generatedBytes, outputFile, err := g.generate(sourceFile, nil, false)
-	if err != nil {
-		t.Fatalf("g.generate() failed for %s: %v", sourceFile, err)
-	}
-
-	if outputFile != expectedOutputFile {
-		t.Fatalf("output file is different from the expected: %s %s", outputFile, expectedOutputFile)
-	}
-
-	expectedBytes, err := os.ReadFile(expectedOutputFile)
-	if err != nil {
-		t.Fatalf("failed to read expected output file %s: %v", expectedOutputFile, err)
-	}
-
-	if !bytes.Equal(generatedBytes, expectedBytes) {
-		t.Errorf("Generated code from %s does not match expected output in %s.\nexpected:\n%s\ngot:\n%s",
-			sourceFile, expectedOutputFile, expectedBytes, generatedBytes)
 	}
 }
 

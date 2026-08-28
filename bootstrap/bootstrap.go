@@ -22,10 +22,12 @@ import (
 	"strings"
 
 	"github.com/google/blueprint"
+	"github.com/google/blueprint/bootstrap/gometadata"
 	"github.com/google/blueprint/depset"
 	"github.com/google/blueprint/pathtools"
 	"github.com/google/blueprint/prebuiltos"
 	"github.com/google/blueprint/proptools"
+	"github.com/google/blueprint/uniquelist"
 )
 
 //go:generate go run ../../blueprint/gobtools/codegen
@@ -99,12 +101,13 @@ var (
 		},
 		"pkg", "plugins")
 
-	verifySerializers = pctx.StaticRule("generateSerializers",
+	verifySerializers = pctx.StaticRule("verifySerializers",
 		blueprint.RuleParams{
-			Command:     "${toybox} rm -f $out && $gobGenCmd -verify $in && ${toybox} touch $out",
+			Command:     "${toybox} rm -f $out && $gobGenCmd -mode=verify $in",
 			CommandDeps: []string{"$gobGenCmd", "${toybox}"},
 			Description: "generate serializers $out",
-		})
+		},
+		"pkgFiles", "dstFile")
 
 	test = pctx.StaticRule("test",
 		blueprint.RuleParams{
@@ -281,6 +284,10 @@ func BootstrapDeps(ctx blueprint.BottomUpMutatorContext) {
 type GoPackageArchiveInfo struct {
 	PkgPath     string
 	ArchiveFile string
+	// The source .go files used to build this package.
+	// As a UniqueList so that GoPackageArchiveInfo is comparable.
+	SourceFiles  uniquelist.UniqueList[string]
+	MetadataFile string
 }
 
 // @auto-generate: gob
@@ -290,7 +297,6 @@ type PackageInfo struct {
 	DirectSrcs  []string
 
 	TransitivePkgs depset.DepSet[GoPackageArchiveInfo]
-	TransitiveSrcs depset.DepSet[string]
 }
 
 var PackageProvider = blueprint.NewProvider[*PackageInfo]()
@@ -378,6 +384,7 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	}
 
 	archiveFile := pathForModuleOut(ctx, name+".a")
+	metadataFile := pathForModuleOut(ctx, "go_package_metadata.json")
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		if ctx.OtherModuleDependencyTag(module) == PluginDepTag {
@@ -416,29 +423,29 @@ func (g *GoPackage) GenerateBuildActions(ctx blueprint.ModuleContext) {
 		return
 	}
 
-	directPackages, transitivePackages, depsSrcs := collectGoDeps(ctx)
+	directPackages, transitivePackages := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, g.properties.PkgPath, archiveFile,
-		srcs, genSrcs, g.properties.EmbedSrcs, directPackages, depsSrcs.ToList())
+	buildGoPackage(ctx, g.properties.PkgPath, archiveFile, metadataFile,
+		srcs, genSrcs, g.properties.EmbedSrcs, directPackages, transitivePackages.ToList())
 
 	blueprint.SetProvider(ctx, PackageProvider, &PackageInfo{
 		Archive: GoPackageArchiveInfo{
-			PkgPath:     g.properties.PkgPath,
-			ArchiveFile: archiveFile,
+			PkgPath:      g.properties.PkgPath,
+			ArchiveFile:  archiveFile,
+			SourceFiles:  uniquelist.Make(pathtools.PrefixPaths(srcs, ctx.ModuleDir())),
+			MetadataFile: metadataFile,
 		},
-		TestTargets: testResultFile,
-		DirectSrcs:  pathtools.PrefixPaths(srcs, ctx.ModuleDir()),
-
+		TestTargets:    testResultFile,
 		TransitivePkgs: transitivePackages,
-		TransitiveSrcs: depsSrcs,
 	})
 }
 
-func collectGoDeps(ctx blueprint.ModuleContext) (directPackages []GoPackageArchiveInfo,
-	transitivePackages depset.DepSet[GoPackageArchiveInfo], transitiveSrcs depset.DepSet[string]) {
+func collectGoDeps(ctx blueprint.ModuleContext) (
+	directPackages []GoPackageArchiveInfo,
+	transitivePackages depset.DepSet[GoPackageArchiveInfo],
+) {
 
 	transitivePackagesBuilder := depset.NewBuilder[GoPackageArchiveInfo](depset.POSTORDER)
-	transitiveSrcsBuilder := depset.NewBuilder[string](depset.POSTORDER)
 
 	ctx.VisitDirectDepsProxy(func(module blueprint.ModuleProxy) {
 		tag := ctx.OtherModuleDependencyTag(module)
@@ -448,31 +455,68 @@ func collectGoDeps(ctx blueprint.ModuleContext) (directPackages []GoPackageArchi
 		if info, ok := blueprint.OtherModuleProvider(ctx, module, PackageProvider); ok {
 			directPackages = append(directPackages, info.Archive)
 			transitivePackagesBuilder.Direct(info.Archive).Transitive(info.TransitivePkgs)
-			transitiveSrcsBuilder.Direct(info.DirectSrcs...).Transitive(info.TransitiveSrcs)
 		}
 	})
 
 	transitivePackages = transitivePackagesBuilder.Build()
-	transitiveSrcs = transitiveSrcsBuilder.Build()
 	return
 }
 
 // buildVerifySerializers creates a rule to verify that the serializers for the package are up to date.
-// It takes transitiveSrcs (sources from dependencies) as implicit dependencies to ensure that
-// a change in any dependency's source code will re-trigger the verification of this package's serializers,
-// ensuring correct incremental builds.
-func buildVerifySerializers(ctx blueprint.ModuleContext, outputFile string, srcs []string, transitiveSrcs []string, archiveFile string) {
-	var srcPaths []string
-	for _, src := range srcs {
-		srcPaths = append(srcPaths, filepath.Join(ctx.ModuleDir(), src))
+// It builds and returns a manifest and a stamp file. The manifest should be added as a dependency
+// of the compilation, so that if the compilation fails, the manifest is still built for users
+// to run the command that updates the serializers.
+func buildVerifySerializers(
+	ctx blueprint.ModuleContext,
+	destinationFile string,
+	stampFile string,
+	srcs []string,
+	archiveFile string,
+	metadataFile string,
+	transitivePackages []GoPackageArchiveInfo,
+) string {
+	srcs = pathtools.PrefixPaths(srcs, ctx.ModuleDir())
+
+	dstFileGlobResult, err := ctx.Glob(pathtools.GlobArgs{Pattern: destinationFile})
+	if err != nil {
+		ctx.ModuleErrorf("%s", err)
+		return stampFile
 	}
+
+	transitiveSrcsCount := 0
+	for _, pkg := range transitivePackages {
+		transitiveSrcsCount += pkg.SourceFiles.Len()
+	}
+
+	implicits := make([]string, 0, 1+transitiveSrcsCount+len(transitivePackages)+len(srcs))
+	implicits = append(implicits, srcs...)
+	implicits = append(implicits, metadataFile)
+	for _, pkg := range transitivePackages {
+		implicits = append(implicits, pkg.MetadataFile)
+		for src := range pkg.SourceFiles.Iter() {
+			implicits = append(implicits, src)
+		}
+	}
+
+	// Add archiveFile as an implicit only to the verify action,
+	// so that if code fails to compile you can still build the
+	// generated file if you need it. Also so if the verification
+	// fails we still have the output file for copying, even
+	// if the actions were run remotely.
+	implicits = append(implicits, archiveFile)
+	// The verifier needs the destination file if it exists,
+	// but will correctly report an error if it doesn't. Use a
+	// glob to find the file if it exists.
+	implicits = append(implicits, dstFileGlobResult...)
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:      verifySerializers,
-		Inputs:    srcPaths,
-		Implicits: append([]string{archiveFile}, transitiveSrcs...),
-		Outputs:   []string{outputFile},
+		Inputs:    []string{metadataFile},
+		Implicits: implicits,
+		Outputs:   []string{stampFile},
 	})
+
+	return stampFile
 }
 
 // A GoBinary is a module for building executable binaries from Go sources.
@@ -547,11 +591,12 @@ func (g *GoBinary) Properties() []interface{} {
 
 func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	var (
-		name        = ctx.ModuleName()
-		archiveFile = pathForModuleOut(ctx, name+".a")
-		aoutFile    = pathForModuleOut(ctx, name)
-		hasPlugins  = false
-		genSrcs     = []string{}
+		name         = ctx.ModuleName()
+		archiveFile  = pathForModuleOut(ctx, name+".a")
+		metadataFile = pathForModuleOut(ctx, "go_package_metadata.json")
+		aoutFile     = pathForModuleOut(ctx, name)
+		hasPlugins   = false
+		genSrcs      = []string{}
 	)
 
 	if !g.skipInstall {
@@ -586,9 +631,10 @@ func (g *GoBinary) GenerateBuildActions(ctx blueprint.ModuleContext) {
 	testResultFile := buildGoTest(ctx, testRoot,
 		name, srcs, genSrcs, testSrcs, g.properties.EmbedSrcs, g.properties.TestData)
 
-	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
+	directPackages, transitivePackages := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, "main", archiveFile, srcs, genSrcs, g.properties.EmbedSrcs, directPackages, transitiveSrcs.ToList())
+	buildGoPackage(ctx, "main", archiveFile, metadataFile, srcs, genSrcs,
+		g.properties.EmbedSrcs, directPackages, transitivePackages.ToList())
 
 	linkImportcfgFile := aoutFile + ".importcfg"
 	linkDeps := buildImportcfgFile(ctx, linkImportcfgFile, transitivePackages.ToList(), true)
@@ -734,8 +780,8 @@ func buildImportcfgFile(ctx builderContext, out string, packages []GoPackageArch
 }
 
 func buildGoPackage(ctx blueprint.ModuleContext,
-	pkgPath string, archiveFile string, srcs []string, genSrcs []string, embedSrcs []string,
-	directDeps []GoPackageArchiveInfo, transitiveSrcs []string) {
+	pkgPath string, archiveFile string, metadataFile string, srcs []string, genSrcs []string, embedSrcs []string,
+	directDeps []GoPackageArchiveInfo, transitivePackages []GoPackageArchiveInfo) {
 
 	var deps []string
 
@@ -744,8 +790,8 @@ func buildGoPackage(ctx blueprint.ModuleContext,
 	deps = append(deps, importcfgFile)
 
 	srcDir := ctx.ModuleDir()
-	srcFiles := pathtools.PrefixPaths(srcs, srcDir)
-	srcFiles = append(srcFiles, genSrcs...)
+	pureSrcFiles := pathtools.PrefixPaths(srcs, srcDir)
+	srcFiles := append(pureSrcFiles, genSrcs...)
 
 	compileArgs := map[string]string{
 		"pkgPath":   pkgPath,
@@ -760,12 +806,46 @@ func buildGoPackage(ctx blueprint.ModuleContext,
 		deps = append(deps, pathtools.PrefixPaths(embedSrcs, srcDir)...)
 	}
 
+	var srcsDir string
+	if len(srcs) > 0 {
+		srcsDir = filepath.Dir(srcs[0])
+	}
+
+	serializersDstFile := filepath.Join(ctx.ModuleDir(), srcsDir, filepath.Base(pkgPath)+"_enc.go")
+	serializersStampFile := archiveFile + ".serializers.stamp"
+
+	directDepsMetadataFiles := make([]string, 0, len(directDeps))
+	for _, dep := range directDeps {
+		directDepsMetadataFiles = append(directDepsMetadataFiles, dep.MetadataFile)
+	}
+
+	metadata := gometadata.GoPackageMetadata{
+		MetadataPath:               metadataFile,
+		PkgPath:                    pkgPath,
+		Sources:                    pureSrcFiles,
+		SerializersDestinationFile: serializersDstFile,
+		VerifySerializersStamp:     serializersStampFile,
+		Deps:                       directDepsMetadataFiles,
+	}
+
+	metadataBytes, err := json.MarshalIndent(metadata, "", "  ")
+	if err != nil {
+		ctx.ModuleErrorf("Failed to marshal go_package_metadata.json: %s", err.Error())
+	}
+	writeFileRule(ctx, metadataFile, string(metadataBytes))
+	// Add to deps because we want this file to be available for other tools to use
+	// even if the compilation fails.
+	deps = append(deps, metadataFile)
+
 	var validations []string
 
-	if ctx.Config().(BootstrapConfig).IsBootstrap() {
-		verifySerializers := archiveFile + ".verify_serializers"
-		buildVerifySerializers(ctx, verifySerializers, srcs, transitiveSrcs, archiveFile)
-		validations = append(validations, verifySerializers)
+	// Don't run the serializer verification for the testPkg, because
+	// the testPkg for a binary will use the module name as the pkgpath,
+	// whereas the source files and main archive will use "main" as the
+	// pkgpath. This trips up the serializers code. Should probably rework
+	// that.
+	if ctx.Config().(BootstrapConfig).IsBootstrap() && filepath.Base(archiveFile) != "testPkg.a" {
+		validations = append(validations, buildVerifySerializers(ctx, serializersDstFile, serializersStampFile, srcs, archiveFile, metadataFile, transitivePackages))
 	}
 
 	ctx.Build(pctx, blueprint.BuildParams{
@@ -825,15 +905,16 @@ func buildGoTest(ctx blueprint.ModuleContext, testRoot,
 	}
 
 	mainFile := filepath.Join(testRoot, "test.go")
+	metadataFile := filepath.Join(testRoot, "go_package_metadata.json")
 	testArchive := filepath.Join(testRoot, "test.a")
 	testBinary := filepath.Join(testRoot, "test")
 	testPassed := filepath.Join(testRoot, "test.passed")
 	testPkgArchive := filepath.Join(testRoot, "testPkg.a")
 
-	directPackages, transitivePackages, transitiveSrcs := collectGoDeps(ctx)
+	directPackages, transitivePackages := collectGoDeps(ctx)
 
-	buildGoPackage(ctx, pkgPath, testPkgArchive,
-		append(srcs, testSrcs...), genSrcs, embedSrcs, directPackages, transitiveSrcs.ToList())
+	buildGoPackage(ctx, pkgPath, testPkgArchive, metadataFile,
+		append(srcs, testSrcs...), genSrcs, embedSrcs, directPackages, transitivePackages.ToList())
 
 	ctx.Build(pctx, blueprint.BuildParams{
 		Rule:    goTestMain,

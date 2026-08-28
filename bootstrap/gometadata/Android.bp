@@ -1,0 +1,7 @@
+bootstrap_go_package {
+    name: "blueprint-gometadata",
+    pkgPath: "github.com/google/blueprint/bootstrap/gometadata",
+    srcs: [
+        "golang_metadata.go",
+    ],
+}

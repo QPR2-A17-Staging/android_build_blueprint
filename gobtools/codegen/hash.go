@@ -186,7 +186,10 @@ func (g *gobGen) hashInterface(hashBody *strings.Builder, fieldName string, type
 }
 
 func (g *gobGen) getTypeNameForHash(pkgName, typeName string) string {
-	pkgPath, _ := g.importPkgs[pkgName]
+	pkgPath := ""
+	if pkgName != "" && pkgName != g.curPackage {
+		pkgPath = g.importPkgs[pkgName]
+	}
 	return fmt.Sprintf("\"%s:%s.%s\"", pkgPath, pkgName, typeName)
 }
 
